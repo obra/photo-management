@@ -2440,7 +2440,9 @@ impl Session {
             match op {
                 Op::Batch { ops } => queue.extend(ops),
                 Op::LightroomIdentityDelta { delta, .. } if seen.insert(Arc::as_ptr(delta) as usize) => {
-                    total = total.checked_add(delta.charged_bytes()?).filter(|n| *n <= MAX_RETAINED_DELTA_PAYLOAD)
+                    total = total
+                        .checked_add(delta.charged_bytes()?)
+                        .filter(|n| *n <= MAX_RETAINED_DELTA_PAYLOAD)
                         .ok_or_else(|| EngineError::Other("Lightroom migration history payload budget exhausted".into()))?;
                 }
                 _ => {}

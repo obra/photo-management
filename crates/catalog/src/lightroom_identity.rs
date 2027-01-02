@@ -1,10 +1,14 @@
 //! Lightroom migration identity follows the catalog's journal and backup, not a mutable Interop mirror.
 //! Only changed entries are retained in ordinary Undo/redo. A damaged/recovered owner can never
 //! be re-authorized by replaying a historic inverse.
-use std::{collections::BTreeMap, io, sync::Arc};
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de::{Error as _, MapAccess, SeqAccess, Visitor}, ser::SerializeMap};
-use std::{fmt, marker::PhantomData};
 use crate::{CatalogError, Result};
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{Error as _, MapAccess, SeqAccess, Visitor},
+    ser::SerializeMap,
+};
+use std::{collections::BTreeMap, io, sync::Arc};
+use std::{fmt, marker::PhantomData};
 
 pub const MAX_INDEX_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_DELTA_PAYLOAD: usize = 48 * 1024 * 1024;
@@ -81,11 +85,15 @@ trait Value: PartialEq + Clone + Serialize {
 }
 
 impl Value for u64 {
-    fn owned_bytes(&self) -> usize { 0 }
+    fn owned_bytes(&self) -> usize {
+        0
+    }
 }
 
 impl Value for String {
-    fn owned_bytes(&self) -> usize { self.capacity() }
+    fn owned_bytes(&self) -> usize {
+        self.capacity()
+    }
 }
 
 // A deliberately conservative owned payload charge, not a process RSS guarantee. Fixed
@@ -99,7 +107,9 @@ fn read_map<'de, D: Deserializer<'de>, V: Value + Deserialize<'de>>(d: D) -> std
     struct MapVisitor<V>(PhantomData<V>);
     impl<'de, V: Value + Deserialize<'de>> Visitor<'de> for MapVisitor<V> {
         type Value = BTreeMap<String, V>;
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("a bounded unique Lightroom identity map") }
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a bounded unique Lightroom identity map")
+        }
         fn visit_map<A: MapAccess<'de>>(self, mut input: A) -> std::result::Result<Self::Value, A::Error> {
             let mut result = BTreeMap::new();
             let mut charged = 0;
@@ -108,7 +118,9 @@ fn read_map<'de, D: Deserializer<'de>, V: Value + Deserialize<'de>>(d: D) -> std
                     return Err(A::Error::custom("duplicate or empty Lightroom identity key"));
                 }
                 charged = plus(charged, charge(&key, None, Some(&value)).map_err(A::Error::custom)?).map_err(A::Error::custom)?;
-                if charged > MAX_STATE_PAYLOAD { return Err(A::Error::custom("Lightroom identity map payload exceeds budget")); }
+                if charged > MAX_STATE_PAYLOAD {
+                    return Err(A::Error::custom("Lightroom identity map payload exceeds budget"));
+                }
                 result.insert(key, value);
             }
             Ok(result)
@@ -121,7 +133,9 @@ fn read_changes<'de, D: Deserializer<'de>, V: Value + Deserialize<'de>>(d: D) ->
     struct ChangesVisitor<V>(PhantomData<V>);
     impl<'de, V: Value + Deserialize<'de>> Visitor<'de> for ChangesVisitor<V> {
         type Value = Vec<Change<V>>;
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("bounded ordered Lightroom identity changes") }
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("bounded ordered Lightroom identity changes")
+        }
         fn visit_seq<A: SeqAccess<'de>>(self, mut input: A) -> std::result::Result<Self::Value, A::Error> {
             // Do not allocate from the untrusted sequence length.
             let mut result: Vec<Change<V>> = Vec::new();
@@ -130,9 +144,10 @@ fn read_changes<'de, D: Deserializer<'de>, V: Value + Deserialize<'de>>(d: D) ->
                 if c.key.is_empty() || c.before == c.after || result.last().is_some_and(|prev| prev.key >= c.key) {
                     return Err(A::Error::custom("invalid or unordered Lightroom identity changes"));
                 }
-                charged = plus(charged, charge(&c.key, c.before.as_ref(), c.after.as_ref()).map_err(A::Error::custom)?)
-                    .map_err(A::Error::custom)?;
-                if charged > MAX_DELTA_PAYLOAD { return Err(A::Error::custom("Lightroom identity delta payload exceeds budget")); }
+                charged = plus(charged, charge(&c.key, c.before.as_ref(), c.after.as_ref()).map_err(A::Error::custom)?).map_err(A::Error::custom)?;
+                if charged > MAX_DELTA_PAYLOAD {
+                    return Err(A::Error::custom("Lightroom identity delta payload exceeds budget"));
+                }
                 result.push(c);
             }
             Ok(result)
@@ -182,8 +197,7 @@ impl LightroomDelta {
         fn count<V: Value>(v: &[Change<V>]) -> Result<usize> {
             v.iter().try_fold(0usize, |n, c| plus(n, charge(&c.key, c.before.as_ref(), c.after.as_ref())?))
         }
-        let bytes = plus(plus(count(&self.photos)?, count(&self.collections)?)?,
-            plus(count(&self.collection_owners)?, count(&self.photo_owners)?)?)?;
+        let bytes = plus(plus(count(&self.photos)?, count(&self.collections)?)?, plus(count(&self.collection_owners)?, count(&self.photo_owners)?)?)?;
         if bytes > MAX_DELTA_PAYLOAD {
             return Err(bad("delta exceeds retained payload budget"));
         }
@@ -191,11 +205,16 @@ impl LightroomDelta {
     }
 
     fn validate(&self, base: &LightroomImportIndex, reverse: bool) -> Result<()> {
-        let bytes = plus(plus(validate_changes(&base.photos, &self.photos, reverse)?,
-            validate_changes(&base.collections, &self.collections, reverse)?)?,
-            plus(validate_changes(&base.collection_owners, &self.collection_owners, reverse)?,
-                validate_changes(&base.photo_owners, &self.photo_owners, reverse)?)?)?;
-        if bytes > MAX_DELTA_PAYLOAD { return Err(bad("delta exceeds retained payload budget")); }
+        let bytes = plus(
+            plus(validate_changes(&base.photos, &self.photos, reverse)?, validate_changes(&base.collections, &self.collections, reverse)?)?,
+            plus(
+                validate_changes(&base.collection_owners, &self.collection_owners, reverse)?,
+                validate_changes(&base.photo_owners, &self.photo_owners, reverse)?,
+            )?,
+        )?;
+        if bytes > MAX_DELTA_PAYLOAD {
+            return Err(bad("delta exceeds retained payload budget"));
+        }
         Ok(())
     }
 }
@@ -204,8 +223,12 @@ fn append_changes<V: Value>(base: &mut BTreeMap<String, V>, changes: &[Change<V>
     for c in changes {
         let wanted = if reverse { &c.before } else { &c.after };
         match wanted {
-            Some(v) => { base.insert(c.key.clone(), v.clone()); }
-            None => { base.remove(&c.key); }
+            Some(v) => {
+                base.insert(c.key.clone(), v.clone());
+            }
+            None => {
+                base.remove(&c.key);
+            }
         }
     }
 }
@@ -225,17 +248,25 @@ impl<V: Value> Serialize for MergedMap<'_, V> {
         let mut delta = self.changes.iter().peekable();
         while let Some(d) = delta.peek() {
             while let Some((k, _)) = base.peek() {
-                if k.as_str() >= d.key.as_str() { break; }
-                if let Some((k, v)) = base.next() { output.serialize_entry(k, v)?; }
+                if k.as_str() >= d.key.as_str() {
+                    break;
+                }
+                if let Some((k, v)) = base.next() {
+                    output.serialize_entry(k, v)?;
+                }
             }
             if base.peek().is_some_and(|(k, _)| k.as_str() == d.key.as_str()) {
                 base.next();
             }
             let value = if self.reverse { &d.before } else { &d.after };
-            if let Some(v) = value { output.serialize_entry(&d.key, v)?; }
+            if let Some(v) = value {
+                output.serialize_entry(&d.key, v)?;
+            }
             delta.next();
         }
-        for (k, v) in base { output.serialize_entry(k, v)?; }
+        for (k, v) in base {
+            output.serialize_entry(k, v)?;
+        }
         output.end()
     }
 }
@@ -261,23 +292,37 @@ impl<V: Value> MergedMap<'_, V> {
         let mut base = self.base.iter().peekable();
         for d in self.changes {
             while let Some((k, _)) = base.peek() {
-                if k.as_str() >= d.key.as_str() { break; }
-                if let Some((k, v)) = base.next() { add(k, v)?; }
+                if k.as_str() >= d.key.as_str() {
+                    break;
+                }
+                if let Some((k, v)) = base.next() {
+                    add(k, v)?;
+                }
             }
-            if base.peek().is_some_and(|(k, _)| k.as_str() == d.key.as_str()) { base.next(); }
+            if base.peek().is_some_and(|(k, _)| k.as_str() == d.key.as_str()) {
+                base.next();
+            }
             let value = if self.reverse { &d.before } else { &d.after };
-            if let Some(v) = value { add(&d.key, v)?; }
+            if let Some(v) = value {
+                add(&d.key, v)?;
+            }
         }
-        for (k, v) in base { add(k, v)?; }
+        for (k, v) in base {
+            add(k, v)?;
+        }
         Ok(charged)
     }
 }
 
 impl<'a> MergedIndex<'a> {
     fn validate_owned_payload(&self) -> Result<()> {
-        let total = plus(plus(self.photos.validate_owned_payload()?, self.collections.validate_owned_payload()?)?,
-            plus(self.collection_owners.validate_owned_payload()?, self.photo_owners.validate_owned_payload()?)?)?;
-        if total > MAX_STATE_PAYLOAD { return Err(bad("aggregate decoded identity state exceeds budget")); }
+        let total = plus(
+            plus(self.photos.validate_owned_payload()?, self.collections.validate_owned_payload()?)?,
+            plus(self.collection_owners.validate_owned_payload()?, self.photo_owners.validate_owned_payload()?)?,
+        )?;
+        if total > MAX_STATE_PAYLOAD {
+            return Err(bad("aggregate decoded identity state exceeds budget"));
+        }
         Ok(())
     }
 
@@ -299,12 +344,19 @@ struct BoundedWriter {
 }
 impl io::Write for BoundedWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.count = self.count.checked_add(bytes.len()).filter(|n| *n <= MAX_INDEX_BYTES)
+        self.count = self
+            .count
+            .checked_add(bytes.len())
+            .filter(|n| *n <= MAX_INDEX_BYTES)
             .ok_or_else(|| io::Error::other("Lightroom import index exceeds 16 MiB"))?;
-        if let Some(v) = &mut self.bytes { v.extend_from_slice(bytes); }
+        if let Some(v) = &mut self.bytes {
+            v.extend_from_slice(bytes);
+        }
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 fn encode<T: Serialize>(value: &T, keep: bool) -> Result<Option<Vec<u8>>> {
@@ -333,7 +385,9 @@ impl LightroomIdentity {
             Self::Unavailable => return Ok(false),
             Self::LegacyUnadopted => return Err(bad("delta without an authoritative baseline")),
         };
-        if delta.is_empty() { return Err(bad("empty delta")); }
+        if delta.is_empty() {
+            return Err(bad("empty delta"));
+        }
         delta.validate(base, reverse)?;
         let merged = MergedIndex::new(base, delta, reverse);
         merged.validate_owned_payload()?;
@@ -353,16 +407,30 @@ fn get<'a, V: Value>(base: &'a BTreeMap<String, V>, changed: &'a BTreeMap<String
 
 // No deletes are staged by current import; the inverse supports deletions naturally.
 // Charge every replacement before insertion, using the previous overlay charge.
-fn stage<V: Value>(base: &BTreeMap<String, V>, changed: &mut BTreeMap<String, V>, bytes: &mut usize, key: String, value: V, limit: usize) -> Result<()> {
-    if key.is_empty() { return Err(bad("empty identity key")); }
+fn stage<V: Value>(
+    base: &BTreeMap<String, V>,
+    changed: &mut BTreeMap<String, V>,
+    bytes: &mut usize,
+    key: String,
+    value: V,
+    limit: usize,
+) -> Result<()> {
+    if key.is_empty() {
+        return Err(bad("empty identity key"));
+    }
     let before = base.get(&key);
     let prior = changed.get(&key).map_or(Ok(0), |prior| charge(&key, before, Some(prior)))?;
     let equal = before == Some(&value);
     let add = if equal { 0 } else { charge(&key, before, Some(&value))? };
     let next = plus(bytes.checked_sub(prior).ok_or_else(|| bad("invalid overlay charge"))?, add)?;
-    if next > limit { return Err(bad("retained identity history budget exceeded")); }
-    if equal { changed.remove(&key); }
-    else { changed.insert(key, value); }
+    if next > limit {
+        return Err(bad("retained identity history budget exceeded"));
+    }
+    if equal {
+        changed.remove(&key);
+    } else {
+        changed.insert(key, value);
+    }
     *bytes = next;
     Ok(())
 }
@@ -399,8 +467,12 @@ pub struct LightroomFinished {
 
 impl LightroomStage {
     pub fn new(identity: &LightroomIdentity, prior_charge: usize) -> Result<Self> {
-        let LightroomIdentity::Ready(base) = identity else { return Err(bad("no authoritative baseline")); };
-        let limit = MAX_RETAINED_DELTA_PAYLOAD.checked_sub(prior_charge).ok_or_else(|| bad("retained identity history budget exceeded"))?
+        let LightroomIdentity::Ready(base) = identity else {
+            return Err(bad("no authoritative baseline"));
+        };
+        let limit = MAX_RETAINED_DELTA_PAYLOAD
+            .checked_sub(prior_charge)
+            .ok_or_else(|| bad("retained identity history budget exceeded"))?
             .min(MAX_DELTA_PAYLOAD);
         Ok(Self::from_base(Arc::clone(base), limit, true))
     }
@@ -410,8 +482,18 @@ impl LightroomStage {
     }
 
     fn from_base(base: Arc<LightroomImportIndex>, limit: usize, authoritative: bool) -> Self {
-        Self { base, photos: BTreeMap::new(), collections: BTreeMap::new(), collection_owners: BTreeMap::new(),
-            photo_owners: BTreeMap::new(), mirror_photos: BTreeMap::new(), mirror_charge: 0, charged: 0, limit, authoritative }
+        Self {
+            base,
+            photos: BTreeMap::new(),
+            collections: BTreeMap::new(),
+            collection_owners: BTreeMap::new(),
+            photo_owners: BTreeMap::new(),
+            mirror_photos: BTreeMap::new(),
+            mirror_charge: 0,
+            charged: 0,
+            limit,
+            authoritative,
+        }
     }
 
     pub fn photo(&self, key: &str) -> Option<u64> {
@@ -427,31 +509,39 @@ impl LightroomStage {
         get(&self.base.photo_owners, &self.photo_owners, key).map(String::as_str)
     }
     pub fn set_photo_owner(&mut self, key: String, owner: String) -> Result<()> {
-        if !self.authoritative { return Ok(()); }
+        if !self.authoritative {
+            return Ok(());
+        }
         stage(&self.base.photo_owners, &mut self.photo_owners, &mut self.charged, key, owner, self.limit)
     }
     /// A raw old-format image key is confined to the current diagnostic mirror.
     /// Never use it as a map lookup, and do not let it collide with scoped keys.
     pub fn set_mirror_photo(&mut self, key: String, id: u64) -> Result<()> {
-        if !self.authoritative { return Ok(()); }
+        if !self.authoritative {
+            return Ok(());
+        }
         stage(&BTreeMap::new(), &mut self.mirror_photos, &mut self.mirror_charge, key, id, MAX_DELTA_PAYLOAD)
     }
     pub fn set_photo(&mut self, key: String, id: u64) -> Result<()> {
-        if self.authoritative {
-            stage(&self.base.photos, &mut self.photos, &mut self.charged, key, id, self.limit)
-        } else { Ok(()) }
+        if self.authoritative { stage(&self.base.photos, &mut self.photos, &mut self.charged, key, id, self.limit) } else { Ok(()) }
     }
     pub fn set_collection(&mut self, key: String, id: u64) -> Result<()> {
-        if !self.authoritative { return Err(bad("transient import cannot stage collections")); }
+        if !self.authoritative {
+            return Err(bad("transient import cannot stage collections"));
+        }
         stage(&self.base.collections, &mut self.collections, &mut self.charged, key, id, self.limit)
     }
     pub fn set_collection_owner(&mut self, key: String, owner: String) -> Result<()> {
-        if !self.authoritative { return Err(bad("transient import cannot stage collection owners")); }
+        if !self.authoritative {
+            return Err(bad("transient import cannot stage collection owners"));
+        }
         stage(&self.base.collection_owners, &mut self.collection_owners, &mut self.charged, key, owner, self.limit)
     }
 
     pub fn finish(self, want_mirror: bool) -> Result<LightroomFinished> {
-        if !self.authoritative { return Ok(LightroomFinished { delta: None, mirror: None }); }
+        if !self.authoritative {
+            return Ok(LightroomFinished { delta: None, mirror: None });
+        }
         let delta = LightroomDelta {
             photos: materialize(&self.base.photos, self.photos),
             collections: materialize(&self.base.collections, self.collections),
@@ -459,7 +549,9 @@ impl LightroomStage {
             photo_owners: materialize(&self.base.photo_owners, self.photo_owners),
         };
         // Cloning strings from the baseline can change their capacity; count actual terminal payload.
-        if delta.charged_bytes()? > self.limit { return Err(bad("retained identity history budget exceeded")); }
+        if delta.charged_bytes()? > self.limit {
+            return Err(bad("retained identity history budget exceeded"));
+        }
         delta.validate(&self.base, false)?;
         let merged = MergedIndex::new(&self.base, &delta, false);
         merged.validate_owned_payload()?;
@@ -474,12 +566,17 @@ impl LightroomStage {
         // Keep old raw photo keys only as current-source diagnostic information. An older
         // finalizer can overwrite this mirror, but no importer ever reads it as authority.
         let mirror = if want_mirror {
-            encode(&Mirror {
-                photos: &self.mirror_photos,
-                collections: MergedMap { base: &self.base.collections, changes: &delta.collections, reverse: false },
-                collection_owners: MergedMap { base: &self.base.collection_owners, changes: &delta.collection_owners, reverse: false },
-            }, true)?
-        } else { None };
+            encode(
+                &Mirror {
+                    photos: &self.mirror_photos,
+                    collections: MergedMap { base: &self.base.collections, changes: &delta.collections, reverse: false },
+                    collection_owners: MergedMap { base: &self.base.collection_owners, changes: &delta.collection_owners, reverse: false },
+                },
+                true,
+            )?
+        } else {
+            None
+        };
         // self drops the immutable base Arc here, before the owner applies the operation.
         Ok(LightroomFinished { delta: (!delta.is_empty()).then(|| Arc::new(delta)), mirror })
     }
@@ -551,8 +648,8 @@ mod tests {
         a.set_photo_owner("shared-path".into(), "source-a".into())?;
         a.set_mirror_photo("same-uuid".into(), 1)?;
         let a = a.finish(true)?;
-        let mirror: serde_json::Value = serde_json::from_slice(a.mirror.as_ref().ok_or_else(|| bad("missing mirror"))?)
-            .map_err(|e| bad(&e.to_string()))?;
+        let mirror: serde_json::Value =
+            serde_json::from_slice(a.mirror.as_ref().ok_or_else(|| bad("missing mirror"))?).map_err(|e| bad(&e.to_string()))?;
         assert_eq!(mirror["photos"]["same-uuid"], 1);
         assert!(mirror["photos"]["stable-source-a-copy"].is_null());
         let a = a.delta.ok_or_else(|| bad("missing delta"))?;
@@ -582,20 +679,14 @@ mod tests {
     fn duplicate_keys_or_stale_second_key_are_all_or_nothing() -> Result<()> {
         let mut owner = LightroomIdentity::ready_empty();
         let bad_delta = Arc::new(LightroomDelta {
-            photos: vec![
-                Change { key: "a".into(), before: None, after: Some(1) },
-                Change { key: "a".into(), before: None, after: Some(2) },
-            ],
+            photos: vec![Change { key: "a".into(), before: None, after: Some(1) }, Change { key: "a".into(), before: None, after: Some(2) }],
             ..Default::default()
         });
         let unchanged = owner.clone();
         assert!(owner.apply_delta(&bad_delta, false).is_err());
         assert_eq!(owner, unchanged);
         let stale_delta = Arc::new(LightroomDelta {
-            photos: vec![
-                Change { key: "a".into(), before: None, after: Some(1) },
-                Change { key: "b".into(), before: Some(2), after: Some(3) },
-            ],
+            photos: vec![Change { key: "a".into(), before: None, after: Some(1) }, Change { key: "b".into(), before: Some(2), after: Some(3) }],
             ..Default::default()
         });
         assert!(owner.apply_delta(&stale_delta, false).is_err());

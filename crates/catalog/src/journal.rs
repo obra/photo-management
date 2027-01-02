@@ -1201,7 +1201,9 @@ fn prepare_lightroom_replay(catalog: &mut Catalog, report: &LoadReport, marker: 
     // Unavailable here is safe even if its best-effort normal format upgrade
     // fails: without a snapshot it must be unavailable again on every open.
     // This case alone requires neither a recovery marker nor compaction.
-    if must_retire || (!report.created && !has_snapshot) { catalog.retire_lightroom_identity(); }
+    if must_retire || (!report.created && !has_snapshot) {
+        catalog.retire_lightroom_identity();
+    }
     let unavailable_at_replay_start = matches!(catalog.lightroom_identity(), crate::lightroom_identity::LightroomIdentity::Unavailable);
     Ok(LightroomReplay { unavailable_at_replay_start, saw_positive, must_retire })
 }
@@ -1734,15 +1736,17 @@ impl Journal {
         uncertain_terminal: bool,
     ) -> Result<bool> {
         let (good_end, log_len) = bounds;
-        let became_unavailable = !replay.unavailable_at_replay_start
-            && matches!(catalog.lightroom_identity(), crate::lightroom_identity::LightroomIdentity::Unavailable);
+        let became_unavailable =
+            !replay.unavailable_at_replay_start && matches!(catalog.lightroom_identity(), crate::lightroom_identity::LightroomIdentity::Unavailable);
         // Complete, gapless retry/resync and a final incomplete append retain
         // the last valid prefix. Do not retire or compact merely because a
         // fragment existed. A full corrupt terminal line or valid future gap
         // is genuine uncertainty, as are lost segments, failed operations,
         // partial rollback and existing recovery markers.
         let unsound = replay.must_retire || became_unavailable || report.failed != 0 || damaged_at.is_some() || uncertain_terminal;
-        if !unsound { return Ok(false); }
+        if !unsound {
+            return Ok(false);
+        }
         // The fence precedes any truncation, replacement, or kept-record publication.
         // The next interrupted open repeats retirement, no matter which snapshot was durable.
         // If a prior or replayed authoritative map could have been concealed by bad bytes,
@@ -1797,7 +1801,14 @@ impl Journal {
         Ok((transfer_recovery, retired_transfer))
     }
 
-    fn finish_authority_recovery(&mut self, catalog: &Catalog, report: &LoadReport, transfer_recovery: bool, retired_transfer: usize, lightroom_recovery: bool) -> Result<()> {
+    fn finish_authority_recovery(
+        &mut self,
+        catalog: &Catalog,
+        report: &LoadReport,
+        transfer_recovery: bool,
+        retired_transfer: usize,
+        lightroom_recovery: bool,
+    ) -> Result<()> {
         // With no damaged tail, a failed replay, a resumed mend, or invalid reciprocal
         // proof still needs a durable downgrade before the library can accept new edits.
         let lightroom_can_finish = lightroom_recovery && self.behind.is_none();

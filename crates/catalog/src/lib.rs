@@ -2227,7 +2227,9 @@ impl Catalog {
     pub fn from_snapshot(s: &str) -> Result<Catalog> {
         let mut c: Catalog = serde_json::from_str(s).map_err(|e| CatalogError::Corrupt(e.to_string()))?;
         c.lightroom_identity.validate().map_err(|e| CatalogError::Corrupt(e.to_string()))?;
-        if !c.repair().is_empty() { c.retire_lightroom_identity(); }
+        if !c.repair().is_empty() {
+            c.retire_lightroom_identity();
+        }
         Ok(c)
     }
 

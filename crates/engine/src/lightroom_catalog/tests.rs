@@ -5513,20 +5513,13 @@ fn native_legacy_lightroom_owner(path: &Path, catalog: &lightcraft_catalog::Cata
     std::fs::write(
         path.join("catalog.snap"),
         serde_json::to_vec(&json!({"format":"lightcraft-catalog","version":1007,"seq":0,"catalog":catalog})).unwrap(),
-    ).unwrap();
+    )
+    .unwrap();
 }
 
 fn legacy_lr_master(catalog: &mut lightcraft_catalog::Catalog, path: &Path) -> PhotoId {
     let id = catalog.alloc_photo_id();
-    let mut p = Photo::new(
-        id,
-        Source::File { path: path.to_string_lossy().into_owned() },
-        "test.ARW",
-        "ARW",
-        20,
-        10,
-        "2026-01-01",
-    );
+    let mut p = Photo::new(id, Source::File { path: path.to_string_lossy().into_owned() }, "test.ARW", "ARW", 20, 10, "2026-01-01");
     p.flag = Flag::Pick;
     p.rating = 5;
     catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
@@ -5834,7 +5827,9 @@ fn lightroom_historical_moved_original_paths_keep_both_scoped_copy_bindings() {
     let dir = fixture::dir("lightroom-alternate-historical-path");
     let historical = dir.join("old-originals");
     let current = dir.join("new-originals");
-    for root in [&historical, &current] { std::fs::create_dir_all(root.join("Photos")).unwrap(); }
+    for root in [&historical, &current] {
+        std::fs::create_dir_all(root.join("Photos")).unwrap();
+    }
     let at = dir.join("same-stable-source.lrcat");
     let library = dir.join("library");
     let mut s = crate::Session::new();
@@ -5875,9 +5870,11 @@ fn lightroom_legacy_empty_adoption_remains_durable_after_later_import_failure_wi
     // must fail without committing either album or any photo.
     let mut old = serde_json::to_value(lightcraft_catalog::Catalog::new()).unwrap();
     old["next_album"] = json!(u64::MAX);
-    std::fs::write(library.join("catalog.snap"), serde_json::to_vec(
-        &json!({"format":"lightcraft-catalog","version":1007,"seq":0,"catalog":old})
-    ).unwrap()).unwrap();
+    std::fs::write(
+        library.join("catalog.snap"),
+        serde_json::to_vec(&json!({"format":"lightcraft-catalog","version":1007,"seq":0,"catalog":old})).unwrap(),
+    )
+    .unwrap();
     let mut s = crate::Session::new();
     s.open_library(&library, false).unwrap();
     assert!(matches!(s.catalog.lightroom_identity(), LightroomIdentity::LegacyUnadopted));
@@ -5912,7 +5909,7 @@ fn lightroom_path_owner_change_does_not_relabel_older_untouched_row_aliases() {
     let a = scoped_lr_ids(&mut s, &at, 2);
     // B becomes the known source at this path, with a DIFFERENT row UUID.
     // This must not relabel A's untouched exact path alias as B's.
-    scoped_lr_catalog_with_copy_uuid(&at, &originals, Some(SCOPED_B), "b-only-copy-uuid", "B old copy", -1, 2);
+    scoped_lr_catalog_with_copy_uuid(&at, &originals, Some(SCOPED_B), "b-only-copy-uuid", "B old copy", (-1, 2));
     let b_old = scoped_lr_ids(&mut s, &at, 1);
     assert_eq!(a[0], b_old[0]);
     assert_ne!(a[1], b_old[1]);
@@ -5931,7 +5928,7 @@ fn lightroom_path_owner_change_does_not_relabel_older_untouched_row_aliases() {
     assert_eq!((s.catalog.photo(b_old[1]).unwrap().flag, s.catalog.photo(b_old[1]).unwrap().rating), (Flag::Reject, 2));
     scoped_lr_catalog(&at, &originals, Some(SCOPED_A), "A old copy", 1, 5);
     assert_eq!(scoped_lr_ids(&mut s, &at, 0), a);
-    scoped_lr_catalog_with_copy_uuid(&at, &originals, Some(SCOPED_B), "b-only-copy-uuid", "B old copy", -1, 2);
+    scoped_lr_catalog_with_copy_uuid(&at, &originals, Some(SCOPED_B), "b-only-copy-uuid", "B old copy", (-1, 2));
     assert_eq!(scoped_lr_ids(&mut s, &at, 0), b_old);
     scoped_lr_catalog(&at, &originals, Some(SCOPED_B), "B new colliding copy", 0, 3);
     assert_eq!(scoped_lr_ids(&mut s, &at, 0), b_new);

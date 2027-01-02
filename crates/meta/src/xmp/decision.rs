@@ -279,19 +279,14 @@ mod tests {
     use crate::parse_xmp_with_decision_witness;
 
     fn packet(body: &str) -> String {
-        format!(
-            r#"<r:RDF xmlns:r="{RDF_NS}" xmlns:a="{XAP_NS}" xmlns:p="{LC_NS}" xmlns:l="{TS_NS}" xmlns:d="{DM_NS}">{body}</r:RDF>"#
-        )
+        format!(r#"<r:RDF xmlns:r="{RDF_NS}" xmlns:a="{XAP_NS}" xmlns:p="{LC_NS}" xmlns:l="{TS_NS}" xmlns:d="{DM_NS}">{body}</r:RDF>"#)
     }
 
     #[test]
     fn explicit_witness_resolves_scalar_aliases_and_real_absence() {
         let attrs = packet(r#"<r:Description r:about="" a:Rating="4" p:flag="pick" l:Pick="pick" d:pick="-1"/>"#);
         let (_, got) = parse_xmp_with_decision_witness(&attrs).unwrap();
-        assert_eq!(
-            got,
-            Some(DecisionScalars { rating: 4, private: Some("pick".into()), legacy: Some("pick".into()), standard: "-1".into() })
-        );
+        assert_eq!(got, Some(DecisionScalars { rating: 4, private: Some("pick".into()), legacy: Some("pick".into()), standard: "-1".into() }));
         let body = packet(r#"<r:Description a:Rating="2" l:Pick="reject"><d:pick>0</d:pick></r:Description>"#);
         let (_, got) = parse_xmp_with_decision_witness(&body).unwrap();
         assert_eq!(got, Some(DecisionScalars { rating: 2, private: None, legacy: Some("reject".into()), standard: "0".into() }));

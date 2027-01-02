@@ -490,16 +490,40 @@ impl MigrationIndex for CanonicalIndex {
 
 #[cfg(test)]
 impl MigrationIndex for ImportIndex {
-    fn photo(&self, key: &str) -> Option<u64> { self.photos.get(key).copied() }
-    fn collection(&self, key: &str) -> Option<u64> { self.collections.get(key).copied() }
-    fn owner(&self, key: &str) -> Option<&str> { self.collection_owners.get(key).map(String::as_str) }
-    fn photo_owner(&self, path: &str) -> Option<&str> { self.photo_owners.get(path).map(String::as_str) }
-    fn set_photo_owner(&mut self, path: String, owner: String) -> crate::Result<()> { self.photo_owners.insert(path, owner); Ok(()) }
-    fn set_mirror_photo(&mut self, _: String, _: u64) -> crate::Result<()> { Ok(()) }
-    fn set_photo(&mut self, key: String, id: u64) -> crate::Result<()> { self.photos.insert(key, id); Ok(()) }
-    fn set_collection(&mut self, key: String, id: u64) -> crate::Result<()> { self.collections.insert(key, id); Ok(()) }
-    fn set_owner(&mut self, key: String, owner: String) -> crate::Result<()> { self.collection_owners.insert(key, owner); Ok(()) }
-    fn finish(&mut self, _: bool) -> crate::Result<LightroomFinished> { Ok(LightroomFinished { delta: None, mirror: None }) }
+    fn photo(&self, key: &str) -> Option<u64> {
+        self.photos.get(key).copied()
+    }
+    fn collection(&self, key: &str) -> Option<u64> {
+        self.collections.get(key).copied()
+    }
+    fn owner(&self, key: &str) -> Option<&str> {
+        self.collection_owners.get(key).map(String::as_str)
+    }
+    fn photo_owner(&self, path: &str) -> Option<&str> {
+        self.photo_owners.get(path).map(String::as_str)
+    }
+    fn set_photo_owner(&mut self, path: String, owner: String) -> crate::Result<()> {
+        self.photo_owners.insert(path, owner);
+        Ok(())
+    }
+    fn set_mirror_photo(&mut self, _: String, _: u64) -> crate::Result<()> {
+        Ok(())
+    }
+    fn set_photo(&mut self, key: String, id: u64) -> crate::Result<()> {
+        self.photos.insert(key, id);
+        Ok(())
+    }
+    fn set_collection(&mut self, key: String, id: u64) -> crate::Result<()> {
+        self.collections.insert(key, id);
+        Ok(())
+    }
+    fn set_owner(&mut self, key: String, owner: String) -> crate::Result<()> {
+        self.collection_owners.insert(key, owner);
+        Ok(())
+    }
+    fn finish(&mut self, _: bool) -> crate::Result<LightroomFinished> {
+        Ok(LightroomFinished { delta: None, mirror: None })
+    }
 }
 
 pub(crate) struct AppliedImport {
@@ -514,9 +538,15 @@ pub(crate) fn index_for_owner(s: &mut crate::Session, data: &CatalogImport) -> c
     // Refuse ambiguous independently owned physical matches before the normal Add phase.
     physical_by_path(s, data)?;
     let master_only = data.photos.iter().all(|p| number(&p.image, "masterImage") == 0)
-        && data.collections.is_empty() && data.members.is_empty() && data.collection_content.is_empty();
+        && data.collections.is_empty()
+        && data.members.is_empty()
+        && data.collection_content.is_empty();
     match s.catalog.lightroom_identity() {
-        LightroomIdentity::Unavailable => return Err(error("Lightroom identity is unavailable after catalog recovery; import into a new library or reconcile source identities explicitly")),
+        LightroomIdentity::Unavailable => {
+            return Err(error(
+                "Lightroom identity is unavailable after catalog recovery; import into a new library or reconcile source identities explicitly",
+            ));
+        }
         LightroomIdentity::Ready(_) => {}
         LightroomIdentity::LegacyUnadopted if master_only => {
             // No new format is necessary for ordinary exact-master matching. A legacy
@@ -524,10 +554,15 @@ pub(crate) fn index_for_owner(s: &mut crate::Session, data: &CatalogImport) -> c
             return Ok(CanonicalIndex(Some(LightroomStage::transient_master_only()), false));
         }
         LightroomIdentity::LegacyUnadopted => {
-            let empty_domain = s.catalog.photos().all(|p| p.copy_of.is_none()) && s.catalog.albums().next().is_none()
-                && s.undo.is_empty() && s.redo.is_empty() && s.interaction.is_none();
+            let empty_domain = s.catalog.photos().all(|p| p.copy_of.is_none())
+                && s.catalog.albums().next().is_none()
+                && s.undo.is_empty()
+                && s.redo.is_empty()
+                && s.interaction.is_none();
             if !empty_domain {
-                return Err(error("Lightroom copies or collections in this older library cannot be attributed to their historical source; import into a new library or reconcile source identities explicitly"));
+                return Err(error(
+                    "Lightroom copies or collections in this older library cannot be attributed to their historical source; import into a new library or reconcile source identities explicitly",
+                ));
             }
             // Independent system provenance of a proven empty catalog domain, not
             // part of the incoming import's Undo. A later import failure must not
@@ -600,11 +635,8 @@ fn photo_identity_keys(data: &CatalogImport, src: &CatalogPhoto, master: Option<
     let role = if number(&src.image, "masterImage") == 0 { "master" } else { "virtual" };
     let family = if role == "virtual" { master.map(|id| id.0.to_string()).unwrap_or_default() } else { String::new() };
     let local = src.source_id.to_string();
-    let (kind, row, mirror) = if src.uuid.is_empty() {
-        ("local", local.as_str(), format!("{owner_path}:{local}"))
-    } else {
-        ("uuid", src.uuid.as_str(), src.uuid.clone())
-    };
+    let (kind, row, mirror) =
+        if src.uuid.is_empty() { ("local", local.as_str(), format!("{owner_path}:{local}")) } else { ("uuid", src.uuid.as_str(), src.uuid.clone()) };
     let stable = stable_catalog_id(data).map(|id| encoded_photo_key(&["stable", id, role, kind, row, &original, &family]));
     let alias = encoded_photo_key(&["path", &owner_path, role, kind, row, &original, &family]);
     PhotoIdentityKeys { stable, alias, mirror }
@@ -618,18 +650,23 @@ fn validate_photo_scope(data: &CatalogImport, index: &dyn MigrationIndex) -> cra
     let mut unique = HashSet::new();
     for src in &data.photos {
         let master = number(&src.image, "masterImage");
-        if master == 0 || refused.contains(&src.source_id) || refused.contains(&master) { continue; }
+        if master == 0 || refused.contains(&src.source_id) || refused.contains(&master) {
+            continue;
+        }
         if !src.uuid.is_empty() && !unique.insert((src.uuid.as_str(), key(&src.path))) {
             return Err(error("ambiguous duplicate Lightroom virtual-copy image identity in the same source"));
         }
     }
-    if stable_catalog_id(data).is_none() && index.photo_owner(&catalog_path_owner_key(data)).is_some()
+    if stable_catalog_id(data).is_none()
+        && index.photo_owner(&catalog_path_owner_key(data)).is_some()
         && data.photos.iter().any(|src| {
             let master = number(&src.image, "masterImage");
             master != 0 && !refused.contains(&src.source_id) && !refused.contains(&master)
         })
     {
-        return Err(error("the Lightroom catalog has no stable identity and its path was previously associated with a catalog; cannot safely match virtual copies"));
+        return Err(error(
+            "the Lightroom catalog has no stable identity and its path was previously associated with a catalog; cannot safely match virtual copies",
+        ));
     }
     Ok(())
 }
@@ -1641,9 +1678,7 @@ fn stage_collections(
         let collection_key = data.catalog_id.as_ref().map_or_else(|| path_key.clone(), |c| format!("lrcat:{c}:{}", number(collection, "id_local")));
         // A path can be reused by a different catalog. Without an ID we cannot prove that an
         // owned path key belongs to this input, so refuse instead of silently mixing albums.
-        if data.catalog_id.is_none()
-            && [Some(&path_key), original_key.as_ref()].into_iter().flatten().any(|k| index.owner(k).is_some())
-        {
+        if data.catalog_id.is_none() && [Some(&path_key), original_key.as_ref()].into_iter().flatten().any(|k| index.owner(k).is_some()) {
             return Err(error(
                 "the Lightroom catalog has no stable identity and its path was previously associated with a catalog; cannot safely match collections",
             ));
@@ -1878,13 +1913,14 @@ fn matched_photo_id(
 ) -> crate::Result<Option<PhotoId>> {
     let master = number(&src.image, "masterImage");
     let path = key(&src.path);
-    if master != 0 && expected_master.is_none() { return Ok(None); }
+    if master != 0 && expected_master.is_none() {
+        return Ok(None);
+    }
     let keys = photo_identity_keys(data, src, expected_master);
     let valid = |k: &str| {
         index.photo(k).map(PhotoId).filter(|id| {
             s.catalog.photo(*id).is_some_and(|p| {
-                let family = if master == 0 { p.copy_of.is_none() }
-                    else { expected_master.is_some_and(|owner| p.copy_of == Some(owner)) };
+                let family = if master == 0 { p.copy_of.is_none() } else { expected_master.is_some_and(|owner| p.copy_of == Some(owner)) };
                 family && source_path(p).is_some_and(|p| key(p) == path)
             })
         })
@@ -1911,9 +1947,12 @@ fn matched_photo_id(
 /// Exact legacy path matching must never arbitrarily collapse two independently held
 /// physical originals, including a recently-deleted record. No filesystem alias scan.
 fn physical_by_path(s: &crate::Session, data: &CatalogImport) -> crate::Result<HashMap<String, PhotoId>> {
-    let master_paths: HashSet<_> = data.photos.iter()
+    let master_paths: HashSet<_> = data
+        .photos
+        .iter()
         .filter(|p| number(&p.image, "masterImage") == 0 && !matches!(p.original, Original::Refused(_)))
-        .map(|p| key(&p.path)).collect();
+        .map(|p| key(&p.path))
+        .collect();
     let mut found = HashMap::new();
     for p in s.catalog.photos().filter(|p| p.copy_of.is_none()) {
         let Some(path) = source_path(p).map(key) else { continue };
@@ -1935,9 +1974,13 @@ pub(crate) fn marks_before_import(s: &crate::Session, data: &CatalogImport, inde
     rows.sort_by_key(|p| number(&p.image, "masterImage") != 0);
     for src in rows {
         let master = number(&src.image, "masterImage");
-        if refused.contains(&src.source_id) || (master != 0 && refused.contains(&master)) { continue; }
+        if refused.contains(&src.source_id) || (master != 0 && refused.contains(&master)) {
+            continue;
+        }
         let Some(id) = matched_photo_id(s, data, index, src, &by_path, masters.get(&master).copied())? else { continue };
-        if master == 0 { masters.insert(src.source_id, id); }
+        if master == 0 {
+            masters.insert(src.source_id, id);
+        }
         let Some(photo) = s.catalog.photo(id) else { continue };
         marks.insert(id, (photo.flag, photo.rating, photo.label));
     }

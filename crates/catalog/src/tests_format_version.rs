@@ -2894,14 +2894,19 @@ fn lightroom_identity_requires_version_1008_for_snapshots_and_numbered_nested_op
 fn lightroom_identity_snapshot_and_replay_preserve_selected_historical_authority() {
     use crate::lightroom_identity::{LightroomIdentity, LightroomStage};
     let files = MemStore { folders: true, ..Default::default() };
-    let open = || Journal::open_with(
-        Box::new(files.clone()), SnapshotPolicy { inline_settings: 0, ..Default::default() },
-        &std::sync::Arc::default(), || Err(CatalogError::Invalid("no old settings".into()))
-    ).unwrap();
+    let open = || {
+        Journal::open_with(Box::new(files.clone()), SnapshotPolicy { inline_settings: 0, ..Default::default() }, &std::sync::Arc::default(), || {
+            Err(CatalogError::Invalid("no old settings".into()))
+        })
+        .unwrap()
+    };
     let (mut j, mut catalog, _) = open();
     assert!(matches!(catalog.lightroom_identity(), LightroomIdentity::Ready(_)));
     let add = photo(&mut catalog);
-    let first = match &add { Op::AddPhoto { photo } => photo.id, _ => panic!("photo fixture") };
+    let first = match &add {
+        Op::AddPhoto { photo } => photo.id,
+        _ => panic!("photo fixture"),
+    };
     let mut stage = LightroomStage::new(catalog.lightroom_identity(), 0).unwrap();
     stage.set_photo("source-a-image-1".into(), first.0).unwrap();
     let delta = stage.finish(false).unwrap().delta.unwrap();
@@ -2915,7 +2920,10 @@ fn lightroom_identity_snapshot_and_replay_preserve_selected_historical_authority
     let (mut j, mut catalog, _) = open();
     assert_eq!(catalog.lightroom_identity(), historical.lightroom_identity());
     let add = photo(&mut catalog);
-    let second = match &add { Op::AddPhoto { photo } => photo.id, _ => panic!("photo fixture") };
+    let second = match &add {
+        Op::AddPhoto { photo } => photo.id,
+        _ => panic!("photo fixture"),
+    };
     let mut stage = LightroomStage::new(catalog.lightroom_identity(), 0).unwrap();
     stage.set_photo("source-b-image-1".into(), second.0).unwrap();
     let delta = stage.finish(false).unwrap().delta.unwrap();
@@ -2964,11 +2972,8 @@ fn lightroom_identity_partial_rollback_replay_retires_and_old_inverse_cannot_rev
     j.snapshot(&catalog).unwrap();
 
     // Actual partial rollback mechanism of the existing Cull regression.
-    let partial = Op::Batch { ops: vec![
-        Op::RemovePhoto { id: ids[0] },
-        Op::RemoveStack { id: stack },
-        Op::SetRating { id: PhotoId(9999), rating: 1 },
-    ] };
+    let partial =
+        Op::Batch { ops: vec![Op::RemovePhoto { id: ids[0] }, Op::RemoveStack { id: stack }, Op::SetRating { id: PhotoId(9999), rating: 1 }] };
     assert!(matches!(catalog.apply(partial.clone()), Err(CatalogError::PartlyApplied { .. })));
     assert!(matches!(catalog.lightroom_identity(), LightroomIdentity::Unavailable));
     j.append(&[partial]).unwrap();
@@ -2990,7 +2995,10 @@ fn positive_lightroom_bindings_survive_contiguous_retry_and_incomplete_tail_with
     let files = MemStore::new();
     let (mut j, mut catalog, _) = Journal::open(Box::new(files.clone())).unwrap();
     let add = photo(&mut catalog);
-    let id = match &add { Op::AddPhoto { photo } => photo.id, _ => panic!("photo fixture") };
+    let id = match &add {
+        Op::AddPhoto { photo } => photo.id,
+        _ => panic!("photo fixture"),
+    };
     let mut stage = LightroomStage::new(catalog.lightroom_identity(), 0).unwrap();
     stage.set_photo("authored-scoped-image".into(), id.0).unwrap();
     let delta = stage.finish(false).unwrap().delta.unwrap();
@@ -3036,7 +3044,10 @@ fn lightroom_uncertain_positive_gap_has_durable_fence_before_recovery_snapshot_f
     let files = MemStore::new();
     let (mut j, mut catalog, _) = Journal::open(Box::new(files.clone())).unwrap();
     let add = photo(&mut catalog);
-    let id = match &add { Op::AddPhoto { photo } => photo.id, _ => panic!("photo fixture") };
+    let id = match &add {
+        Op::AddPhoto { photo } => photo.id,
+        _ => panic!("photo fixture"),
+    };
     let mut stage = LightroomStage::new(catalog.lightroom_identity(), 0).unwrap();
     stage.set_photo("authored-image".into(), id.0).unwrap();
     let album_id = catalog.alloc_album_id();
@@ -3044,10 +3055,9 @@ fn lightroom_uncertain_positive_gap_has_durable_fence_before_recovery_snapshot_f
     let delta = stage.finish(false).unwrap().delta.unwrap();
     let mut album = Album::new(album_id, "Retain album");
     album.photos = vec![id];
-    let batch = Op::Batch { ops: vec![
-        add, Op::AddAlbum { album }, Op::SetFlag { id, flag: Flag::Pick },
-        Op::LightroomIdentityDelta { delta, reverse:false }
-    ] };
+    let batch = Op::Batch {
+        ops: vec![add, Op::AddAlbum { album }, Op::SetFlag { id, flag: Flag::Pick }, Op::LightroomIdentityDelta { delta, reverse: false }],
+    };
     catalog.apply_new(batch.clone()).unwrap();
     j.append(&[batch]).unwrap();
     j.snapshot(&catalog).unwrap();
@@ -3073,7 +3083,10 @@ fn log_only_older_owner_keeps_ordinary_edit_access_if_upgrade_is_deferred() {
     use crate::lightroom_identity::LightroomIdentity;
     let mut catalog = Catalog::new();
     let add = photo(&mut catalog);
-    let id = match &add { Op::AddPhoto { photo } => photo.id, _ => panic!("photo fixture") };
+    let id = match &add {
+        Op::AddPhoto { photo } => photo.id,
+        _ => panic!("photo fixture"),
+    };
     let m = MemStore::new();
     m.set(LOG, format!("{}\n", encode_record(1, &add)).into_bytes());
     let refusing = Refusing { files: m.clone(), refuse: |name| name == SNAPSHOT };
@@ -3097,15 +3110,17 @@ fn lightroom_delta_and_later_xmp_system_intent_can_share_numbered_journal_batch(
     let files = MemStore::new();
     let (mut j, mut catalog, _) = Journal::open(Box::new(files.clone())).unwrap();
     let add = photo(&mut catalog);
-    let id = match &add { Op::AddPhoto { photo } => photo.id, _ => panic!("photo fixture") };
+    let id = match &add {
+        Op::AddPhoto { photo } => photo.id,
+        _ => panic!("photo fixture"),
+    };
     let mut stage = LightroomStage::new(catalog.lightroom_identity(), 0).unwrap();
     stage.set_photo("authored-image".into(), id.0).unwrap();
     let delta = stage.finish(false).unwrap().delta.unwrap();
     let intent = XmpIntent { version: 1, pending: true };
-    let record = Op::Batch { ops: vec![
-        add, Op::LightroomIdentityDelta { delta, reverse: false },
-        Op::SetXmpIntent { id, expected: None, value: Some(intent) },
-    ] };
+    let record = Op::Batch {
+        ops: vec![add, Op::LightroomIdentityDelta { delta, reverse: false }, Op::SetXmpIntent { id, expected: None, value: Some(intent) }],
+    };
     // Importer terminal delta may have system XMP receipt bookkeeping appended
     // before journal persistence; require the actual general batch semantics.
     catalog.apply(record.clone()).unwrap();

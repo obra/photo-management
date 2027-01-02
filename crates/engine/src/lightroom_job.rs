@@ -462,7 +462,10 @@ pub fn commit_prepared(s: &mut crate::Session, mut prepared: PreparedLightroom) 
     Ok(LightroomCompletion { report, finalization: LightroomArchiveFinalization { path, bytes } })
 }
 
-fn prepare_identity(s: &mut crate::Session, prepared: &mut PreparedLightroom) -> crate::Result<(lightroom_catalog::CanonicalIndex, lightroom_catalog::ExistingMarks)> {
+fn prepare_identity(
+    s: &mut crate::Session,
+    prepared: &mut PreparedLightroom,
+) -> crate::Result<(lightroom_catalog::CanonicalIndex, lightroom_catalog::ExistingMarks)> {
     prepared.normal.revalidate_add(s);
     let result = lightroom_catalog::index_for_owner(s, &prepared.data).and_then(|index| {
         let marks = lightroom_catalog::marks_before_import(s, &prepared.data, &index)?;

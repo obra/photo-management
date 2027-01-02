@@ -434,7 +434,8 @@ fn opening_says_how_far_it_has_come() {
     assert!(matches!(c.lightroom_identity(), crate::lightroom_identity::LightroomIdentity::Ready(_)));
     let mut authored_old = c.clone();
     authored_old.lightroom_identity = crate::lightroom_identity::LightroomIdentity::LegacyUnadopted;
-    let old = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{LIGHTCRAFT_VERSION},\"seq\":5,\"catalog\":{}}}\n", authored_old.to_snapshot());
+    let old =
+        format!("{{\"format\":\"lightcraft-catalog\",\"version\":{LIGHTCRAFT_VERSION},\"seq\":5,\"catalog\":{}}}\n", authored_old.to_snapshot());
     let m = drive();
     m.set(SNAPSHOT, old.into_bytes());
     let progress = Arc::default();
