@@ -2581,6 +2581,437 @@ fn persistent_reimport_keeps_copy_and_collection_ids_and_capture_time() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Regression: a newly-created catalog backup must retain enough migration identity to reimport
+/// its exact Lightroom source without duplicating virtual copies or collection hierarchy.
+/// The source original is intentionally offline. No media or path-identity guessing.
+fn restore_migration_catalog(path: &Path, originals: &Path) {
+    use crate::lightroom_fixture::{self as fixture, Field::Integer as I, Table, text};
+    let mut tables = fixture::one_photo(originals, "");
+    tables.retain(|table| table.name != "Adobe_imageDevelopSettings");
+    let images = tables.iter_mut().find(|t| t.name == "Adobe_images").unwrap();
+    images.columns = "id_local INTEGER PRIMARY KEY, id_global, fileFormat, fileHeight, fileWidth, masterImage, pick, rating, rootFile, copyName, colorLabels, captureTime";
+    images.rows = vec![
+        vec![
+            I(101),
+            text("restore-master-101"),
+            text("RAW"),
+            I(240),
+            I(320),
+            I(0),
+            I(1),
+            I(5),
+            I(1),
+            text(""),
+            text("Blue"),
+            text("2026-01-01T10:00:00"),
+        ],
+        vec![
+            I(102),
+            text("restore-copy-102"),
+            text("RAW"),
+            I(240),
+            I(320),
+            I(101),
+            I(-1),
+            I(2),
+            I(1),
+            text("Independent proof copy"),
+            text("Red"),
+            text("2026-01-01T10:00:00"),
+        ],
+    ];
+    tables.extend([
+        Table {
+            name: "Adobe_variablesTable",
+            columns: "id_local INTEGER PRIMARY KEY, name, value",
+            rows: vec![vec![I(1), text("Adobe_storeProviderID"), text("968AF29B-EEE2-481E-8AF9-55DD82965F49")]],
+        },
+        Table {
+            name: "AgLibraryCollection",
+            columns: "id_local INTEGER PRIMARY KEY, parent, name, creationId, systemOnly",
+            rows: vec![
+                vec![I(201), I(0), text("Authored migration set"), text("collection.group"), I(0)],
+                vec![I(202), I(201), text("Authored migration album"), text("collection"), I(0)],
+            ],
+        },
+        Table {
+            name: "AgLibraryCollectionImage",
+            columns: "id_local INTEGER PRIMARY KEY, collection, image, positionInCollection",
+            rows: vec![vec![I(1), I(202), I(102), text("a")], vec![I(2), I(202), I(101), text("b")]],
+        },
+    ]);
+    fixture::write(path, &tables);
+}
+
+fn migration_restore_witness(s: &crate::Session) -> Value {
+    let photos: BTreeMap<u64, Value> = s
+        .catalog
+        .photos()
+        .map(|p| {
+            (
+                p.id.0,
+                json!({"path":source_path(p), "flag":p.flag, "rating":p.rating, "label":p.label, "copyOf":p.copy_of.map(|id|id.0),
+            "copyName":p.copy_name, "deleted":p.deleted, "captured":p.captured}),
+            )
+        })
+        .collect();
+    let albums: BTreeMap<u64, Value> = s
+        .catalog
+        .albums()
+        .map(|a| {
+            (
+                a.id.0,
+                json!({"name":a.name,"folder":a.folder,"parent":a.parent.map(|id|id.0),
+            "members":a.photos.iter().map(|id|id.0).collect::<Vec<_>>()}),
+            )
+        })
+        .collect();
+    json!({"photos":photos,"albums":albums})
+}
+
+fn migration_restore_first_witness(s: &crate::Session, first: &Value, original: &Path) -> Value {
+    assert_eq!(first["imported"], 2);
+    assert_eq!(first["photos"], 2);
+    assert_eq!(first["collections"], 2);
+    assert_eq!(first["failed"], json!([]));
+    assert_eq!(first["skipped"], json!([]));
+    assert_eq!(first["missing"], json!([original]));
+    let master = PhotoId(first["mapping"]["101"].as_u64().unwrap());
+    let copy = PhotoId(first["mapping"]["102"].as_u64().unwrap());
+    assert_ne!(master, copy);
+    let m = s.catalog.photo(master).unwrap();
+    let c = s.catalog.photo(copy).unwrap();
+    let blue = s.catalog.label_from_name("Blue");
+    let red = s.catalog.label_from_name("Red");
+    assert!(blue.is_some() && red.is_some() && blue != red);
+    assert_eq!((m.flag, m.rating, m.label, m.copy_of), (Flag::Pick, 5, blue, None));
+    assert_eq!((c.flag, c.rating, c.label, c.copy_of), (Flag::Reject, 2, red, Some(master)));
+    assert_eq!((source_path(m), source_path(c)), (original.to_str(), original.to_str()));
+    assert_eq!(c.copy_name.as_deref(), Some("Independent proof copy"));
+    assert!(!m.deleted && !c.deleted);
+    let mut albums = s.catalog.albums();
+    let set = albums.find(|a| a.name == "Authored migration set").unwrap();
+    let album = s.catalog.albums().find(|a| a.name == "Authored migration album").unwrap();
+    assert!(set.folder && !album.folder);
+    assert_eq!((set.parent, album.parent), (None, Some(set.id)));
+    assert_eq!(album.photos, vec![copy, master]);
+    assert_eq!((s.catalog.len(), s.catalog.albums().count()), (2, 2));
+    migration_restore_witness(s)
+}
+
+#[test]
+fn fresh_catalog_backup_restore_keeps_lightroom_reimport_copy_and_collection_identity() {
+    use crate::lightroom_fixture as fixture;
+    let dir = fixture::dir("restore-lightroom-reimport");
+    let source_path = dir.join("authored.lrcat");
+    let originals = dir.join("fixture-root");
+    std::fs::create_dir_all(originals.join("Photos")).unwrap();
+    let original = originals.join("Photos/test.ARW");
+    restore_migration_catalog(&source_path, &originals);
+    let source_dir = dir.join("source-library");
+    let restored_dir = dir.join("restored-library");
+    let backup_dir = dir.join("backup");
+    let params = json!({"path":source_path, "updateExisting":false});
+    let mut source = crate::Session::new();
+    source.open_library(&source_dir, false).unwrap();
+    let first = source.execute("library.importLightroom", &params).unwrap();
+    let before = migration_restore_first_witness(&source, &first, &original);
+    source.close_library().unwrap();
+    source.open_library(&source_dir, false).unwrap();
+    let repeat = source.execute("library.importLightroom", &params).unwrap();
+    assert_eq!(repeat["imported"], 0, "ordinary cold repeated import must be idempotent");
+    assert_eq!(repeat["mapping"], first["mapping"]);
+    assert_eq!(migration_restore_witness(&source), before);
+    let backup = source.execute("library.backupNow", &json!({"directory":backup_dir})).unwrap();
+    assert_eq!(backup["catalogOnly"], true);
+    assert_eq!(backup["backup"]["photos"], 2);
+    let point = backup["backup"]["point"].as_str().unwrap();
+    source.close_library().unwrap();
+
+    // This is a new library with no previous migration identity file or cached records.
+    let mut restored = crate::Session::new();
+    restored.open_library(&restored_dir, false).unwrap();
+    let generation = restored.library_generation();
+    let receipt = restored.execute("library.restoreBackup", &json!({"directory":backup_dir,"point":point,"confirm":true})).unwrap();
+    assert_eq!(receipt["point"], point);
+    assert_eq!(receipt["photos"], 2);
+    assert_eq!(receipt["catalogOnly"], true);
+    assert_ne!(restored.library_generation(), generation);
+    assert!(restored.has_open(&restored_dir));
+    assert_eq!(migration_restore_witness(&restored), before);
+    restored.close_library().unwrap();
+
+    restored.open_library(&restored_dir, false).unwrap();
+    let again = restored.execute("library.importLightroom", &params).unwrap();
+    let observed = migration_restore_witness(&restored);
+    restored.close_library().unwrap();
+    restored.open_library(&restored_dir, false).unwrap();
+    assert_eq!(migration_restore_witness(&restored), observed, "persisted state must be observed even if it is wrong");
+    restored.close_library().unwrap();
+    assert!(!original.exists());
+    // Prior exact build adds a new virtual copy and recreates both collection records here.
+    assert_eq!(
+        (again["imported"].clone(), &again["mapping"], observed),
+        (json!(0), &first["mapping"], before),
+        "a newly-created backup must preserve the imported source identities through restore and reimport"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A different, independently identified Lightroom catalog names the same offline original.
+/// Collection display names and local IDs deliberately collide with the A fixture; the
+/// collection owner, photo UUIDs, copy marks/name and ordered membership differ.
+fn restore_migration_other_catalog(path: &Path, originals: &Path) {
+    use crate::lightroom_fixture::{self as fixture, Field::Integer as I, Table, text};
+    let mut tables = fixture::one_photo(originals, "");
+    tables.retain(|table| table.name != "Adobe_imageDevelopSettings");
+    let images = tables.iter_mut().find(|t| t.name == "Adobe_images").unwrap();
+    images.columns = "id_local INTEGER PRIMARY KEY, id_global, fileFormat, fileHeight, fileWidth, masterImage, pick, rating, rootFile, copyName, colorLabels, captureTime";
+    images.rows = vec![
+        vec![
+            I(101),
+            text("restore-other-master-101"),
+            text("RAW"),
+            I(240),
+            I(320),
+            I(0),
+            I(1),
+            I(3),
+            I(1),
+            text(""),
+            text("Blue"),
+            text("2026-01-01T10:00:00"),
+        ],
+        vec![
+            I(102),
+            text("restore-other-copy-102"),
+            text("RAW"),
+            I(240),
+            I(320),
+            I(101),
+            I(-1),
+            I(3),
+            I(1),
+            text("Other proof copy"),
+            text("Blue"),
+            text("2026-01-01T10:00:00"),
+        ],
+    ];
+    tables.extend([
+        Table {
+            name: "Adobe_variablesTable",
+            columns: "id_local INTEGER PRIMARY KEY, name, value",
+            rows: vec![vec![I(1), text("Adobe_storeProviderID"), text("19D89C09-6AC0-4667-89B0-8F08F2154BC9")]],
+        },
+        Table {
+            name: "AgLibraryCollection",
+            columns: "id_local INTEGER PRIMARY KEY, parent, name, creationId, systemOnly",
+            rows: vec![
+                vec![I(201), I(0), text("Authored migration set"), text("collection.group"), I(0)],
+                vec![I(202), I(201), text("Authored migration album"), text("collection"), I(0)],
+            ],
+        },
+        Table {
+            name: "AgLibraryCollectionImage",
+            columns: "id_local INTEGER PRIMARY KEY, collection, image, positionInCollection",
+            rows: vec![vec![I(1), I(202), I(101), text("a")], vec![I(2), I(202), I(102), text("b")]],
+        },
+    ]);
+    fixture::write(path, &tables);
+}
+
+fn restore_migration_report_ids(report: &Value, original: &Path, added: u64) -> [PhotoId; 2] {
+    assert_eq!(report["imported"], added);
+    assert_eq!(report["photos"], 2);
+    assert_eq!(report["collections"], 2);
+    assert_eq!(report["failed"], json!([]));
+    assert_eq!(report["skipped"], json!([]));
+    assert_eq!(report["missing"], json!([original]));
+    ["101", "102"].map(|key| PhotoId(report["mapping"][key].as_u64().unwrap()))
+}
+
+fn restore_migration_family_ids(s: &crate::Session) -> [u64; 2] {
+    let set = s.catalog.albums().find(|a| a.folder && a.name == "Authored migration set").unwrap();
+    let album = s.catalog.albums().find(|a| !a.folder && a.name == "Authored migration album").unwrap();
+    assert_eq!((set.parent, album.parent), (None, Some(set.id)));
+    [set.id.0, album.id.0]
+}
+
+/// Regression: the destination's former Interop mapping must not acquire authority over
+/// numerically reused records from an unrelated catalog-only restore. Existing physical master
+/// resolution by exact same original path is permitted; virtual copies and collections remain
+/// separate. Both same-catalog cold positive controls are proven before the hazardous branch.
+#[test]
+fn catalog_restore_reimport_ignores_stale_destination_lightroom_copy_and_collection_identity() {
+    use crate::lightroom_fixture as fixture;
+    let dir = std::fs::canonicalize(fixture::dir("restore-lightroom-stale-destination")).unwrap();
+    let originals = dir.join("fixture-root");
+    std::fs::create_dir_all(originals.join("Photos")).unwrap();
+    let original = originals.join("Photos/test.ARW");
+    assert!(!original.exists());
+    let catalog_a = dir.join("source-a.lrcat");
+    let catalog_b = dir.join("source-b.lrcat");
+    restore_migration_catalog(&catalog_a, &originals);
+    restore_migration_other_catalog(&catalog_b, &originals);
+    let params_a = json!({"path":catalog_a,"updateExisting":false});
+    let params_b = json!({"path":catalog_b,"updateExisting":false});
+    let source_dir = dir.join("source-library");
+    let restored_dir = dir.join("destination-library");
+    let backup_dir = dir.join("backup");
+
+    let mut source = crate::Session::new().with_fs();
+    source.open_library(&source_dir, false).unwrap();
+    source.execute("library.xmpPreferences", &json!({"autoWrite":false})).unwrap();
+    let first_a = source.execute("library.importLightroom", &params_a).unwrap();
+    let _ = migration_restore_first_witness(&source, &first_a, &original);
+    let [master_a, copy_a] = restore_migration_report_ids(&first_a, &original, 2);
+    let album_ids_a = restore_migration_family_ids(&source);
+    let green = source.catalog.label_from_name("Green").unwrap();
+    let yellow = source.catalog.label_from_name("Yellow").unwrap();
+    assert_ne!(green, yellow);
+    source
+        .commit(
+            "Independent retained A marks",
+            Op::Batch {
+                ops: vec![
+                    Op::SetFlag { id: master_a, flag: Flag::Reject },
+                    Op::SetRating { id: master_a, rating: 1 },
+                    Op::SetLabel { id: master_a, label: Some(green) },
+                    Op::SetFlag { id: copy_a, flag: Flag::Pick },
+                    Op::SetRating { id: copy_a, rating: 4 },
+                    Op::SetLabel { id: copy_a, label: Some(yellow) },
+                ],
+            },
+        )
+        .unwrap();
+    let retained_a = migration_restore_witness(&source);
+    source.close_library().unwrap();
+    source.open_library(&source_dir, false).unwrap();
+    let repeat_a = source.execute("library.importLightroom", &params_a).unwrap();
+    assert_eq!(restore_migration_report_ids(&repeat_a, &original, 0), [master_a, copy_a]);
+    assert_eq!(repeat_a["mapping"], first_a["mapping"]);
+    assert_eq!(migration_restore_witness(&source), retained_a);
+    let backup = source.execute("library.backupNow", &json!({"directory":backup_dir})).unwrap();
+    assert_eq!(backup["catalogOnly"], true);
+    assert_eq!(backup["backup"]["photos"], 2);
+    let point = backup["backup"]["point"].as_str().unwrap();
+    source.close_library().unwrap();
+    drop(source);
+
+    let mut destination = crate::Session::new().with_fs();
+    destination.open_library(&restored_dir, false).unwrap();
+    destination.execute("library.xmpPreferences", &json!({"autoWrite":false})).unwrap();
+    let first_b = destination.execute("library.importLightroom", &params_b).unwrap();
+    let [master_b, copy_b] = restore_migration_report_ids(&first_b, &original, 2);
+    let album_ids_b = restore_migration_family_ids(&destination);
+    // A and B were independently imported into empty catalogs. Their numeric IDs,
+    // source paths, collection names and local Lightroom IDs coincide by construction.
+    assert_eq!([master_b, copy_b], [master_a, copy_a]);
+    assert_eq!(album_ids_b, album_ids_a);
+    let [bm, bc] = [master_b, copy_b].map(|id| destination.catalog.photo(id).unwrap());
+    let blue = destination.catalog.label_from_name("Blue").unwrap();
+    assert_ne!(blue, green);
+    assert_ne!(blue, yellow);
+    assert_eq!((bm.flag, bm.rating, bm.label, bm.copy_of), (Flag::Pick, 3, Some(blue), None));
+    assert_eq!((bc.flag, bc.rating, bc.label, bc.copy_of), (Flag::Reject, 3, Some(blue), Some(master_b)));
+    assert_eq!(bc.copy_name.as_deref(), Some("Other proof copy"));
+    assert_eq!((source_path(bm), source_path(bc)), (original.to_str(), original.to_str()));
+    let b_album = destination.catalog.albums().find(|a| a.id.0 == album_ids_b[1]).unwrap();
+    assert_eq!(b_album.photos, vec![master_b, copy_b]);
+    let prior_b = migration_restore_witness(&destination);
+    assert_ne!(prior_b, retained_a);
+    destination.close_library().unwrap();
+    destination.open_library(&restored_dir, false).unwrap();
+    let repeat_b = destination.execute("library.importLightroom", &params_b).unwrap();
+    assert_eq!(restore_migration_report_ids(&repeat_b, &original, 0), [master_b, copy_b]);
+    assert_eq!(repeat_b["mapping"], first_b["mapping"]);
+    assert_eq!(migration_restore_witness(&destination), prior_b);
+
+    // The old implementation persists these exact B bindings only in its sidecar. This
+    // setup witness reads its typed entries if that optional convenience cache still exists;
+    // the fix need not retain that file nor read it to match restored records.
+    let index_path = restored_dir.join("Interop/lightroom-index.json");
+    if index_path.is_file() {
+        let index: Value = serde_json::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
+        assert_eq!(index["photos"]["restore-other-copy-102"], copy_b.0);
+        for (local, expected) in [(201, album_ids_b[0]), (202, album_ids_b[1])] {
+            let key = format!("lrcat:19D89C09-6AC0-4667-89B0-8F08F2154BC9:{local}");
+            assert_eq!(index["collections"][key.as_str()], expected);
+            assert_eq!(index["collection_owners"][key.as_str()], "19D89C09-6AC0-4667-89B0-8F08F2154BC9");
+        }
+    }
+    let generation = destination.library_generation();
+    let restored = destination.execute("library.restoreBackup", &json!({"directory":backup_dir,"point":point,"confirm":true})).unwrap();
+    assert_eq!(restored["point"], point);
+    assert_eq!(restored["photos"], 2);
+    assert_eq!(restored["catalogOnly"], true);
+    assert_ne!(destination.library_generation(), generation);
+    assert!(destination.has_open(&restored_dir));
+    assert_eq!(migration_restore_witness(&destination), retained_a);
+    destination.close_library().unwrap();
+    destination.open_library(&restored_dir, false).unwrap();
+    assert_eq!(migration_restore_witness(&destination), retained_a);
+
+    // Directly reimport B into restored A, without first refreshing any A sidecar.
+    // Deliberately observe the result and repeat cold before asserting the semantic RED.
+    let again = destination.execute("library.importLightroom", &params_b).unwrap();
+    assert_eq!(again["photos"], 2);
+    assert_eq!(again["collections"], 2);
+    assert_eq!(again["failed"], json!([]));
+    assert_eq!(again["skipped"], json!([]));
+    assert_eq!(again["missing"], json!([original]));
+    let [returned_master, returned_copy] = ["101", "102"].map(|k| PhotoId(again["mapping"][k].as_u64().unwrap()));
+    let observed = migration_restore_witness(&destination);
+    destination.close_library().unwrap();
+    destination.open_library(&restored_dir, false).unwrap();
+    assert_eq!(migration_restore_witness(&destination), observed, "observe the persisted result first, even if wrong");
+    let cold_repeat = destination.execute("library.importLightroom", &params_b).unwrap();
+    assert_eq!(cold_repeat["imported"], 0);
+    assert_eq!(cold_repeat["mapping"], again["mapping"]);
+    assert_eq!(migration_restore_witness(&destination), observed, "same B source must remain idempotent even if the first match was wrong");
+
+    let a_photos_unchanged = retained_a["photos"].as_object().unwrap().iter().all(|(id, row)| observed["photos"].get(id.as_str()) == Some(row));
+    let a_albums_unchanged = retained_a["albums"].as_object().unwrap().iter().all(|(id, row)| observed["albums"].get(id.as_str()) == Some(row));
+    let observed_b_copy = destination.catalog.photo(returned_copy).unwrap();
+    let independent_copy = returned_copy != copy_a
+        && returned_copy != master_a
+        && observed_b_copy.copy_of == Some(master_a)
+        && source_path(observed_b_copy) == original.to_str()
+        && observed_b_copy.copy_name.as_deref() == Some("Other proof copy")
+        && (observed_b_copy.flag, observed_b_copy.rating, observed_b_copy.label) == (Flag::Reject, 3, Some(blue))
+        && !observed_b_copy.deleted;
+    let b_families: Vec<_> = destination.catalog.albums().filter(|a| !album_ids_a.contains(&a.id.0)).collect();
+    let independent_family = b_families.len() == 2
+        && b_families.iter().any(|set| {
+            set.folder
+                && set.name == "Authored migration set"
+                && set.parent.is_none()
+                && b_families.iter().any(|album| {
+                    !album.folder
+                        && album.name == "Authored migration album"
+                        && album.parent == Some(set.id)
+                        && album.photos == vec![master_a, returned_copy]
+                })
+        });
+    let observed_counts = (destination.catalog.len(), destination.catalog.albums().count());
+    destination.close_library().unwrap();
+    assert!(!original.exists());
+    assert_eq!(
+        (
+            again["imported"].clone(),
+            returned_master == master_a,
+            independent_copy,
+            independent_family,
+            a_photos_unchanged,
+            a_albums_unchanged,
+            observed_counts
+        ),
+        (json!(1), true, true, true, true, true, (3, 4)),
+        "stale B Interop bindings must not alias A's restored copy or collection IDs: again={again}; persisted={observed}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A deliberately offline master and virtual copy. The expanded catalog adds a real JPEG
 /// and a new virtual copy of the original master, with its own independent marks.
 fn marking_reimport_catalog(path: &Path, originals: &Path, expanded: bool) {
