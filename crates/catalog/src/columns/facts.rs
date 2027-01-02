@@ -26,6 +26,8 @@ pub(crate) mod bit {
     pub(crate) const CLOCK_UNTRUSTED: u32 = 1 << 13;
     /// Valid recorded local capture time includes an explicit fractional second (including .000).
     pub(crate) const KNOWN_SUBSECOND: u32 = 1 << 14;
+    /// Recorded, syntactically valid capture time through the second.
+    pub(crate) const RECORDED_TIME: u32 = 1 << 15;
     /// [`super::shape`], from here up.
     pub(crate) const SHAPE_AT: u32 = 16;
 }
@@ -53,14 +55,14 @@ impl Facts {
         let number = |v: Option<f32>| v.filter(|v| !v.is_nan()).map_or(NONE, f32::to_bits);
         // (a camera steps in thirds or halves; a half is told from its neighbours, which is all that is asked)
         let bias = m.exposure_bias.filter(|b| b.is_finite()).map(|b| (b * 3.0).round() as i8);
-        let known_subsecond = p.capture_provenance == CaptureProvenance::RecordedMetadata
+        let recorded_time = p.capture_provenance == CaptureProvenance::RecordedMetadata
             && p.captured.as_deref().is_some_and(|iso| {
-                super::plain_time(iso) == Some(19)
-                    && iso.as_bytes().get(19) == Some(&b'.')
-                    && iso.as_bytes().get(20).is_some_and(u8::is_ascii_digit)
-                    && crate::dates::ends_as_a_time_does(iso)
-                    && lightcraft_meta::DateTime::parse_iso(iso).is_some()
+                super::plain_time(iso) == Some(19) && crate::dates::ends_as_a_time_does(iso) && lightcraft_meta::DateTime::parse_iso(iso).is_some()
             });
+        let known_subsecond = recorded_time
+            && p.captured
+                .as_deref()
+                .is_some_and(|iso| iso.as_bytes().get(19) == Some(&b'.') && iso.as_bytes().get(20).is_some_and(u8::is_ascii_digit));
         let marks = [
             (bias.is_some(), bit::BIASED),
             (p.stop_hint == StopHint::Break, bit::BREAK),
@@ -69,6 +71,7 @@ impl Facts {
             (m.regions.iter().any(|r| r.kind == RegionKind::Face), bit::FACES),
             (p.capture_provenance.clock_untrusted(), bit::CLOCK_UNTRUSTED),
             (known_subsecond, bit::KNOWN_SUBSECOND),
+            (recorded_time, bit::RECORDED_TIME),
         ];
         let bits = marks.into_iter().filter(|(on, _)| *on).fold(0, |all, (_, b)| all | b);
         Facts {

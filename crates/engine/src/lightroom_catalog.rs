@@ -10,7 +10,7 @@ use std::sync::{
 
 use crate::lightroom_sqlite::{Database, FileSource, LiveTable, Value as SqlValue};
 use crate::product::NAME;
-use lightcraft_catalog::{Album, Flag, Op, Photo, PhotoId, Source};
+use lightcraft_catalog::{Album, ColorLabel, Flag, Op, Photo, PhotoId, Source};
 use lightcraft_geom::{Affine, Orientation, Point, Rect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1351,8 +1351,9 @@ fn strip_xmp_sentinels(value: &mut Value) {
     }
 }
 
-/// Import into the current library. Existing edited records are preserved unless explicitly
-/// requested; missing originals remain catalogued for later relinking. The source catalog is read-only.
+/// Import into the current library. Existing ratings, flags and color labels are preserved;
+/// existing Develop edits are preserved unless explicitly replaced. Missing originals remain
+/// catalogued for later relinking. The source catalog is read-only.
 pub fn import(s: &mut crate::Session, path: &Path, update_existing: bool) -> crate::Result<Value> {
     import_selected(s, path, update_existing, None)
 }
@@ -1389,9 +1390,14 @@ fn apply(s: &mut crate::Session, data: CatalogImport, update_existing: bool) -> 
         .collect();
     let missing_sources: HashSet<String> =
         data.photos.iter().filter(|p| number(&p.image, "masterImage") == 0).filter(|p| !p.original_is_file()).map(|p| key(&p.path)).collect();
+    let existing_marks = marks_before_import(s, &data, &index);
     let files = crate::import::import(s, &paths, crate::import::ImportMode::Add)?;
-    let applied =
-        apply_prepared(s, data, ApplyPrepared { update_existing, files, index: &mut index, archive_path, missing_sources: &missing_sources, undo0 })?;
+    let applied = apply_prepared(
+        s,
+        data,
+        ApplyPrepared { update_existing, files, index: &mut index, archive_path, missing_sources: &missing_sources, undo0 },
+        &existing_marks,
+    )?;
     if let Some(path) = index_path {
         s.persist()?;
         let bytes = serde_json::to_vec(&applied.index).map_err(|e| error(e.to_string()))?;
@@ -1687,9 +1693,62 @@ fn apply_capture_time(p: &mut Photo, capture_time: &str) {
     p.captured = Some(capture_time.into());
 }
 
+/// The exact records an import resolved before its normal-file step, including neutral marks.
+pub(crate) type ExistingMarks = HashMap<PhotoId, (Flag, u8, Option<ColorLabel>)>;
+
+/// Use the same resolution for protecting existing marks as for applying the catalog.
+/// The path check is part of the existing resolver, not a new identity rule.
+fn matched_photo_id(
+    s: &crate::Session,
+    data: &CatalogImport,
+    index: &ImportIndex,
+    src: &CatalogPhoto,
+    by_path: &HashMap<String, PhotoId>,
+) -> Option<PhotoId> {
+    let indexed = index
+        .photos
+        .get(&identity(data, src))
+        .copied()
+        .map(PhotoId)
+        .filter(|id| s.catalog.photo(*id).is_some_and(|p| source_path(p).is_some_and(|path| key(path) == key(&src.path))));
+    indexed.or_else(|| if number(&src.image, "masterImage") == 0 { by_path.get(&key(&src.path)).copied() } else { None })
+}
+
+/// Snapshot only the matched records, on the owner before the normal-file step. A normal Add
+/// reports promoted Local originals as imported too, so its receipt alone cannot distinguish
+/// an existing record from a new one for protecting marks.
+pub(crate) fn marks_before_import(s: &crate::Session, data: &CatalogImport, index: &ImportIndex) -> ExistingMarks {
+    let master_paths: HashSet<_> = data.photos.iter().filter(|p| number(&p.image, "masterImage") == 0).map(|p| key(&p.path)).collect();
+    let by_path: HashMap<_, _> = s
+        .catalog
+        .photos()
+        .filter(|p| p.copy_of.is_none())
+        .filter_map(|p| source_path(p).map(|path| (key(path), p.id)))
+        .filter(|(path, _)| master_paths.contains(path))
+        .collect();
+    let refused: HashSet<_> = data.photos.iter().filter(|p| matches!(p.original, Original::Refused(_))).map(|p| p.source_id).collect();
+    data.photos
+        .iter()
+        .filter_map(|src| {
+            let master = number(&src.image, "masterImage");
+            if refused.contains(&src.source_id) || (master != 0 && refused.contains(&master)) {
+                return None;
+            }
+            let id = matched_photo_id(s, data, index, src, &by_path)?;
+            let photo = s.catalog.photo(id)?;
+            Some((id, (photo.flag, photo.rating, photo.label)))
+        })
+        .collect()
+}
+
 /// Turn the read catalog into library records in one undo step and return the import report
 /// (added, missing, failed, warnings and skipped images).
-pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, context: ApplyPrepared<'_>) -> crate::Result<AppliedImport> {
+pub(crate) fn apply_prepared(
+    s: &mut crate::Session,
+    mut data: CatalogImport,
+    context: ApplyPrepared<'_>,
+    existing_marks: &ExistingMarks,
+) -> crate::Result<AppliedImport> {
     let ApplyPrepared { update_existing, files, index, archive_path, missing_sources, undo0 } = context;
     // nothing but a file type LightCraft reads becomes a record, whichever route got here (#2135)
     refuse_non_media(&mut data);
@@ -1746,13 +1805,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         if refused.contains(&src.source_id) || (master != 0 && refused.contains(&master)) {
             continue;
         }
-        let indexed = index
-            .photos
-            .get(&identity(&data, src))
-            .copied()
-            .map(PhotoId)
-            .filter(|id| s.catalog.photo(*id).is_some_and(|p| source_path(p).is_some_and(|path| key(path) == key(&src.path))));
-        let existing_id = indexed.or_else(|| if master == 0 { by_path.get(&key(&src.path)).copied() } else { None });
+        let existing_id = matched_photo_id(s, &data, index, src, &by_path);
         // (set when the record is made from the catalog's own row alone: its size is the file's, as stored)
         let mut offline = false;
         // (the photo kept its own profile over one made for another camera: the import's `keptOwnProfile`. A photo this
@@ -1927,6 +1980,9 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             _ => Flag::None,
         };
         p.label = s.catalog.label_from_name(text(&src.image, "colorLabels"));
+        // Restore the owner's exact pre-import marks after both XMP and Lightroom's own row.
+        // New records (including a new virtual copy) have no snapshot entry and keep their own row's marks.
+        (p.flag, p.rating, p.label) = existing_marks.get(&p.id).copied().unwrap_or((p.flag, p.rating, p.label));
         let capture_time = text(&src.image, "captureTime");
         if lightcraft_catalog::dates::iso_seconds(capture_time).is_some() {
             apply_capture_time(&mut p, capture_time);

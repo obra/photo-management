@@ -119,6 +119,7 @@
 //! | 1004 | dedicated managed Copy publication provenance | `Photo.managed_copy` |
 //! | 1005 | distinguish camera timing evidence from filesystem dates | `Photo.capture_provenance`, `Op::SetCaptureProvenance` |
 //! | 1006 | durable last marks-only Review receipt | `Catalog.last_cull_receipt`, `Op::SetCullReceipt` |
+//! | 1007 | transferred exposure membership | `Photo.transfer_exposure` |
 //!
 //! Teststrip numbers its own formats from 1001 and reads LightCraft's up to [`LIGHTCRAFT_VERSION`]. LightCraft goes on
 //! counting from there, so a number between the two is its, unknown here, and refused as newer; and LightCraft refuses
@@ -189,6 +190,12 @@ use lightcraft_product::NAME;
 
 pub const SNAPSHOT: &str = "catalog.snap";
 pub const LOG: &str = "catalog.log";
+// Durable intent to mend, spanning the repaired snapshot publication and replay.
+const TRANSFER_RECOVERY_FENCE: &str = "catalog.transfer-exposure-recovery-v1007";
+// The marker is its format-specific reserved name. Empty content means an
+// interrupted exclusive create can only leave the recognized sentinel, not
+// an unrecognizable prefix. Nonempty or non-regular entries still refuse.
+const TRANSFER_RECOVERY_MARKER: &[u8] = b"";
 pub(crate) const FORMAT: &str = "lightcraft-catalog";
 const DENOISER_FORMAT_VERSION: u32 = 15;
 /// The format that records and replays source facts (`Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb`).
@@ -222,7 +229,8 @@ const XMP_OUTBOX_FORMAT_VERSION: u32 = 1003;
 const MANAGED_COPY_FORMAT_VERSION: u32 = 1004;
 const CAPTURE_PROVENANCE_FORMAT_VERSION: u32 = 1005;
 const CULL_RECEIPT_FORMAT_VERSION: u32 = 1006;
-pub const VERSION: u32 = CULL_RECEIPT_FORMAT_VERSION;
+const TRANSFER_EXPOSURE_FORMAT_VERSION: u32 = 1007;
+pub const VERSION: u32 = TRANSFER_EXPOSURE_FORMAT_VERSION;
 /// The newest of LightCraft's own formats this build reads (see the module docs).
 pub const LIGHTCRAFT_VERSION: u32 = INFRARED_FORMAT_VERSION;
 
@@ -1115,15 +1123,51 @@ impl Loaded {
     }
 }
 
-/// Read `catalog.snap` and check it, in order: the stamp ([`SnapHeader`]: a snapshot of another
-/// format is corrupt, a newer version is refused), then the layout ([`refuse_unknown_layout`]: an
-/// unknown top-level key or a [`SEGMENTS`] folder is refused), then the catalog itself. One parse
-/// when the file is laid out as this build writes it ([`OnePass`]); otherwise each check parses
-/// the bytes it needs, as before. Nothing is written either way.
+fn check_transfer_version(version: u32, catalog: &Catalog) -> Result<()> {
+    if version < TRANSFER_EXPOSURE_FORMAT_VERSION && catalog.photos().any(|photo| photo.transfer_exposure.is_some()) {
+        return Err(CatalogError::Corrupt(format!(
+            "Catalog v{version} contains transfer exposure evidence requiring v{TRANSFER_EXPOSURE_FORMAT_VERSION}"
+        )));
+    }
+    Ok(())
+}
+
+fn has_transfer_evidence(op: &Op) -> bool {
+    let mut pending = vec![op];
+    while let Some(op) = pending.pop() {
+        match op {
+            Op::AddPhoto { photo } if photo.transfer_exposure.is_some() => return true,
+            Op::Batch { ops } => pending.extend(ops),
+            _ => {}
+        }
+    }
+    false
+}
+
+// Never remove or overwrite an unrecognized file at this catalog-owned path.
+fn transfer_recovery_pending(store: &mut dyn Store) -> Result<bool> {
+    match store.matches_file(TRANSFER_RECOVERY_FENCE, TRANSFER_RECOVERY_MARKER).map_err(io)? {
+        None => Ok(false),
+        Some(true) => Ok(true),
+        Some(false) => Err(CatalogError::Corrupt("Unrecognized transfer exposure recovery marker".into())),
+    }
+}
+
+/// An exclusive, directory-synced recovery file must precede any destructive
+/// recovery action. The fixed name is the only acceptable fence.
+fn ensure_transfer_recovery(store: &mut dyn Store) -> Result<()> {
+    if !keep_recovery_file(store, TRANSFER_RECOVERY_FENCE, TRANSFER_RECOVERY_MARKER).map_err(io)? {
+        return Err(CatalogError::Corrupt("Unrecognized transfer exposure recovery marker".into()));
+    }
+    Ok(())
+}
+
+/// Read and check the stamp, layout, then the catalog itself. Nothing is written.
 fn read_snapshot(store: &mut dyn Store, bytes: &[u8], progress: &Arc<LoadProgress>) -> Result<Loaded> {
     if let Ok(one) = shared::counting(progress.clone(), || serde_json::from_slice::<OnePass>(bytes)) {
         // format, version and keys were checked during the pass; the folder is all that's left
         refuse_segments_folder(store)?;
+        check_transfer_version(one.version, &one.file.catalog)?;
         return Ok(Loaded::whole(one.version, one.file, bytes));
     }
     // the header first: a newer snapshot may not parse as this version's catalog
@@ -1144,10 +1188,12 @@ fn read_snapshot(store: &mut dyn Store, bytes: &[u8], progress: &Arc<LoadProgres
     if refuse_unknown_layout(store, Some(bytes))? {
         let m = Manifest::read(bytes).map_err(|why| CatalogError::Corrupt(format!("{SNAPSHOT}: {why}")))?;
         let (catalog, saved) = segments::load(store, &m, progress)?;
+        check_transfer_version(h.version, &catalog)?;
         let saved = Some(saved.beside(bytes));
         return Ok(Loaded { version: h.version, file: SnapFile { seq: m.seq, catalog }, saved, bytes: m.bytes() + bytes.len() as u64 });
     }
     let s: SnapFile = serde_json::from_slice(bytes).map_err(|e| CatalogError::Corrupt(format!("{SNAPSHOT}: {e}")))?;
+    check_transfer_version(h.version, &s.catalog)?;
     Ok(Loaded::whole(h.version, s, bytes))
 }
 
@@ -1179,13 +1225,18 @@ fn refuse_lost_snapshot(store: &mut dyn Store, log: Option<&[u8]>) -> Result<()>
 /// The catalog at a point, and the segments it is made of.
 fn read_point(store: &mut dyn Store, name: &str, progress: &Arc<LoadProgress>) -> Result<(Catalog, Option<Saved>)> {
     let (mut catalog, saved) = match segments::open_point(store, name)? {
-        segments::Held::Segments(m) => segments::load(store, &m, progress).map(|(catalog, saved)| (catalog, Some(saved)))?,
+        segments::Held::Segments(m) => {
+            let (catalog, saved) = segments::load(store, &m, progress)?;
+            check_transfer_version(m.version(), &catalog)?;
+            (catalog, Some(saved))
+        }
         segments::Held::Whole(text) => (read_snapshot(store, &text, progress)?.file.catalog, None),
     };
     match &saved {
         Some(_) => catalog.repair_tables(&mut Vec::new()),
         None => drop(catalog.repair()),
     }
+    catalog.retire_invalid_transfer_pairs(true);
     Ok((catalog, saved))
 }
 
@@ -1306,7 +1357,12 @@ impl Journal {
         };
         let lost = match harm {
             Ok(()) => Vec::new(),
-            Err(CatalogError::Damaged(_)) => segments::mend(store.as_mut(), snap.as_deref(), now())?,
+            Err(CatalogError::Damaged(_)) => {
+                // Mend can publish an older/partial catalog before open_as runs. Leave a durable
+                // fence first, so even a crash between those operations cannot revive pairing.
+                ensure_transfer_recovery(store.as_mut())?;
+                segments::mend(store.as_mut(), snap.as_deref(), now())?
+            }
             Err(e) => return Err(e),
         };
         Self::open_as(store, policy, progress, resolve, lost, true, false)
@@ -1339,6 +1395,7 @@ impl Journal {
         existing_only: bool,
     ) -> Result<(Journal, Catalog, LoadReport)> {
         let mut report = LoadReport { lost, ..Default::default() };
+        let transfer_recovery = transfer_recovery_pending(store.as_mut())?;
         let snap = store.read(SNAPSHOT).map_err(io)?;
         let log = store.read(LOG).map_err(io)?;
         report.created = snap.is_none() && log.is_none();
@@ -1348,6 +1405,17 @@ impl Journal {
         report.kept_files = store.keeps_replaced_formats();
         let has_snapshot = snap.is_some();
         let (mut catalog, snapshot_version, mut j) = Self::at_snapshot(store, snap, log.as_deref(), progress, &mut report)?;
+        // at_snapshot first refuses a lost snapshot with retained points as
+        // damaged, rather than confusing interrupted mend with an orphan fence.
+        if transfer_recovery && report.created {
+            return Err(CatalogError::Corrupt("Transfer exposure recovery has no catalog to recover".into()));
+        }
+        // A damaged replay can remove every positive reference in memory while
+        // the older durable snapshot still has one. Remember whether it could
+        // revive before any truncation or replacement of the log.
+        let snapshot_had_transfer_authority = log.as_ref().is_some_and(|log| !log.is_empty())
+            && snapshot_version.is_some_and(|version| version >= TRANSFER_EXPOSURE_FORMAT_VERSION)
+            && catalog.photos().any(|photo| photo.transfer_exposure.as_ref().is_some_and(|proof| proof.peer.is_some()));
         if !allow_upstream && !report.created && snapshot_version.is_none_or(|version| version < STOP_HINT_FORMAT_VERSION) {
             return Err(CatalogError::Invalid("This older library needs an explicit Open Library choice before it can be upgraded.".into()));
         }
@@ -1409,6 +1477,11 @@ impl Journal {
                     report.stale += 1;
                 }
                 Some((seq, op)) if j.seq.checked_add(1) == Some(seq) => {
+                    if snapshot_version.unwrap_or(0) < TRANSFER_EXPOSURE_FORMAT_VERSION && has_transfer_evidence(&op) {
+                        return Err(CatalogError::Corrupt(format!(
+                            "{LOG} record {seq} contains transfer exposure evidence without a v{TRANSFER_EXPOSURE_FORMAT_VERSION} snapshot"
+                        )));
+                    }
                     unprotected_infrared = unprotected_infrared || (predates_infrared && has_infrared(&op));
                     // (a batch that was only partly taken back when it was applied is logged as it was: replaying it is
                     // not damage, see `Catalog::replay_op`)
@@ -1450,6 +1523,15 @@ impl Journal {
             good_end = next;
             needs_newline = !has_nl;
         }
+
+        let (transfer_recovery, retired_transfer) = j.retire_replayed_transfer_authority(
+            &mut catalog,
+            &mut report,
+            transfer_recovery,
+            snapshot_had_transfer_authority,
+            &mut damaged_at,
+            (good_end, log.len()),
+        )?;
 
         // An older (or snapshot-less) library is brought to this build's format before anything
         // is appended: a snapshot in this format makes older builds refuse the library instead
@@ -1532,11 +1614,70 @@ impl Journal {
                 j.behind_at = (j.seq, j.log_bytes);
             }
         }
+        j.finish_transfer_recovery(&catalog, &report, transfer_recovery, retired_transfer)?;
         if let Some(saved) = &j.saved {
             j.changed = saved.changed(&catalog);
         }
         catalog.revision = 0;
         Ok((j, catalog, report))
+    }
+
+    fn retire_replayed_transfer_authority(
+        &mut self,
+        catalog: &mut Catalog,
+        report: &mut LoadReport,
+        mut transfer_recovery: bool,
+        snapshot_had_transfer_authority: bool,
+        damaged_at: &mut Option<usize>,
+        bounds: (usize, usize),
+    ) -> Result<(bool, usize)> {
+        let (good_end, log_len) = bounds;
+        // A gap, failed replay or lost snapshot segment may have concealed a revocation.
+        // Retire only positive claims (retaining the no-heuristic marker). Do this AFTER
+        // replay so later surviving AddPhoto records cannot bring that authority back.
+        let sound_transfer_history = !transfer_recovery
+            && report.lost.is_empty()
+            && report.failed == 0
+            && report.torn_fragments == 0
+            && damaged_at.is_none()
+            && good_end == log_len;
+        let retired_transfer = catalog.retire_invalid_transfer_pairs(sound_transfer_history);
+        // Before truncating damaged bytes or replacing the log/snapshot, make
+        // the conservative downgrade itself recoverable across a process or
+        // directory-sync failure. Ordinary clean opens need no extra writes.
+        if transfer_recovery || retired_transfer != 0 || (!sound_transfer_history && snapshot_had_transfer_authority) {
+            ensure_transfer_recovery(self.store.as_mut())?;
+            transfer_recovery = true;
+        }
+        if retired_transfer != 0 {
+            report.repaired.push(format!("{retired_transfer} transfer exposure claims retired"));
+            // Keep the damaged bytes until the downgrade is durable, rather than truncating
+            // the only evidence of the recovery before publishing the safe snapshot.
+            if good_end < log_len {
+                *damaged_at = Some(damaged_at.unwrap_or(good_end));
+            }
+        }
+        Ok((transfer_recovery, retired_transfer))
+    }
+
+    fn finish_transfer_recovery(&mut self, catalog: &Catalog, report: &LoadReport, transfer_recovery: bool, retired_transfer: usize) -> Result<()> {
+        // With no damaged tail, a failed replay, a resumed mend, or invalid reciprocal
+        // proof still needs a durable downgrade before the library can accept new edits.
+        if (retired_transfer != 0 || transfer_recovery) && report.damaged.is_none() && report.upgraded_from.is_none() {
+            self.snapshot(catalog)?;
+        }
+        if transfer_recovery {
+            // Store::write_atomic may only best-effort sync the directory on
+            // native filesystems. Do not remove the fence until the recovery's
+            // snapshot and log namespace are confirmed durable.
+            self.store.sync().map_err(io)?;
+            if !transfer_recovery_pending(self.store.as_mut())? {
+                return Err(CatalogError::Corrupt("Transfer exposure recovery marker disappeared".into()));
+            }
+            self.store.remove(TRANSFER_RECOVERY_FENCE).map_err(io)?;
+            self.store.sync().map_err(io)?;
+        }
+        Ok(())
     }
 
     /// The state `snap`, the bytes of `catalog.snap`, holds, with its format: what the log is replayed on.
@@ -1877,6 +2018,7 @@ impl Journal {
         let managed_copy = behind < MANAGED_COPY_FORMAT_VERSION;
         let capture_evidence = behind < CAPTURE_PROVENANCE_FORMAT_VERSION;
         let cull_receipt = behind < CULL_RECEIPT_FORMAT_VERSION;
+        let transfer_exposure = behind < TRANSFER_EXPOSURE_FORMAT_VERSION;
         let mut pending: Vec<_> = ops.iter().collect();
         while let Some(op) = pending.pop() {
             match op {
@@ -1885,6 +2027,7 @@ impl Journal {
                 Op::SetCaptureProvenance { .. } if capture_evidence => return true,
                 Op::AddPhoto { photo } if capture_evidence && !photo.capture_provenance.is_unknown() => return true,
                 Op::AddPhoto { photo } if managed_copy && photo.managed_copy.is_some() => return true,
+                Op::AddPhoto { photo } if transfer_exposure && photo.transfer_exposure.is_some() => return true,
                 Op::AddPhoto { photo } if people && !photo.meta.confirmed_people.is_empty() => return true,
                 Op::SetMeta { meta, .. } if people && !meta.confirmed_people.is_empty() => return true,
                 Op::SetDngOrigin { .. } if origin => return true,
@@ -1914,7 +2057,7 @@ impl Journal {
         }
         if self.needs_snapshot_for(ops) {
             return Err(CatalogError::Io(format!(
-                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes, infrared settings, automatic XMP intents, managed Copy publication, capture date provenance, or Cull receipts"
+                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes, infrared settings, automatic XMP intents, managed Copy publication, capture date provenance, Cull receipts, or transferred exposure membership"
             )));
         }
         let t0 = web_time::Instant::now();
@@ -2247,6 +2390,7 @@ impl Journal {
         self.wait()?;
         catalog.retire_xmp_for_restore(current);
         catalog.retire_cull_receipt();
+        catalog.retire_invalid_transfer_pairs(false);
         let now = self.set_aside(current)?;
         self.put_back(&catalog, None, now)?;
         Ok(catalog)
@@ -2264,6 +2408,8 @@ impl Journal {
         let (mut catalog, saved) = read_point(self.store.as_mut(), name, progress)?;
         catalog.retire_xmp_for_restore(current);
         catalog.retire_cull_receipt();
+        // A historical catalog is not proof that its old physical paths are still owned.
+        catalog.retire_invalid_transfer_pairs(false);
         self.hold = name.to_string();
         let restored = self.set_aside(current).and_then(|text| self.put_back(&catalog, saved, text));
         self.hold.clear();
@@ -2429,6 +2575,227 @@ mod startup_tests {
         // Explicit open succeeds; this also establishes our fixture really is a readable catalog.
         let (_, catalog, _) = Journal::open(Box::new(mem)).unwrap();
         assert!(catalog.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod transfer_recovery_tests {
+    use super::*;
+    use crate::{CaptureProvenance, Flag, MediaKind, MemStore, Photo, PhotoId, Source, TransferExposure};
+
+    fn pair() -> Catalog {
+        let mut catalog = Catalog::new();
+        let mut ops = Vec::new();
+        for (extension, peer) in [("dng", PhotoId(2)), ("jpg", PhotoId(1))] {
+            let id = catalog.alloc_photo_id();
+            let name = format!("frame.{extension}");
+            let path = format!("copy/{name}");
+            let mut photo = Photo::new(id, Source::File { path: path.clone() }, &name, extension, 500, 400, "2026-01-01T00:00:00");
+            photo.kind = if extension == "dng" { MediaKind::Raw } else { MediaKind::Image };
+            photo.captured = Some("2016-05-14T10:00:00".into());
+            photo.capture_provenance = CaptureProvenance::RecordedMetadata;
+            photo.meta.camera = "Fixture camera".into();
+            photo.flag = if extension == "dng" { Flag::Pick } else { Flag::Reject };
+            photo.rating = if extension == "dng" { 5 } else { 2 };
+            photo.transfer_exposure = Some(Box::new(TransferExposure { path, peer: Some(peer) }));
+            ops.push(Op::AddPhoto { photo: Box::new(photo) });
+        }
+        catalog.apply(Op::Batch { ops }).unwrap();
+        assert_eq!(catalog.len(), 2);
+        assert_claims(&catalog, true);
+        catalog
+    }
+
+    fn assert_claims(catalog: &Catalog, positive: bool) {
+        assert_eq!(catalog.len(), 2);
+        assert_eq!(catalog.companion_of(PhotoId(2)), positive.then_some(PhotoId(1)));
+        for (id, peer) in [(PhotoId(1), PhotoId(2)), (PhotoId(2), PhotoId(1))] {
+            let photo = catalog.photo(id).unwrap();
+            let proof = photo.transfer_exposure.as_deref().expect("retain explicit no-heuristic marker");
+            assert_eq!(proof.peer, positive.then_some(peer));
+            assert_eq!(photo.source, Source::File { path: proof.path.clone() });
+            let marks = if id == PhotoId(1) { (Flag::Pick, 5) } else { (Flag::Reject, 2) };
+            assert_eq!((photo.flag, photo.rating), marks);
+        }
+    }
+
+    fn seed(mem: &MemStore, version: u32, catalog: &Catalog) {
+        let snap = serde_json::json!({"format": FORMAT, "version": version, "seq": 2, "catalog": catalog});
+        mem.set(SNAPSHOT, serde_json::to_vec(&snap).unwrap());
+    }
+
+    #[test]
+    fn current_clean_pair_survives_cold_open_and_interrupted_mend_does_not_revive_it() {
+        let mem = MemStore::default();
+        seed(&mem, VERSION, &pair());
+        let (journal, catalog, _) = Journal::open(Box::new(mem.clone())).unwrap();
+        assert_claims(&catalog, true);
+        drop(journal);
+
+        // Simulate a process stopping after mend's replacement snap landed but before replay.
+        mem.set(TRANSFER_RECOVERY_FENCE, TRANSFER_RECOVERY_MARKER.to_vec());
+        let (journal, catalog, _) = Journal::open(Box::new(mem.clone())).unwrap();
+        assert_claims(&catalog, false);
+        assert!(mem.get(TRANSFER_RECOVERY_FENCE).is_none());
+        drop(journal);
+        // A subsequent ordinary open must not restore the old reciprocal claims.
+        let (_, catalog, _) = Journal::open(Box::new(mem)).unwrap();
+        assert_claims(&catalog, false);
+    }
+
+    #[test]
+    fn damaged_tail_cannot_restore_positive_claims_on_next_clean_open() {
+        let mem = MemStore::default();
+        seed(&mem, VERSION, &pair());
+        mem.set(LOG, b"torn transfer recovery".to_vec());
+        let (journal, catalog, report) = Journal::open(Box::new(mem.clone())).unwrap();
+        assert_claims(&catalog, false);
+        assert!(report.damaged.is_some());
+        drop(journal);
+        let (_, catalog, _) = Journal::open(Box::new(mem)).unwrap();
+        assert_claims(&catalog, false);
+    }
+
+    #[test]
+    fn older_snapshot_and_log_only_wire_cannot_silently_admit_transfer_marker() {
+        let mem = MemStore::default();
+        let catalog = pair();
+        seed(&mem, TRANSFER_EXPOSURE_FORMAT_VERSION - 1, &catalog);
+        assert!(matches!(Journal::open(Box::new(mem)), Err(CatalogError::Corrupt(_))));
+        let mem = MemStore::default();
+        let photo = catalog.photo(PhotoId(1)).unwrap();
+        let op = Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(photo.as_ref().clone()) }] };
+        // Use the journal fixture encoder; no originals or new content evidence are involved.
+        mem.set(LOG, encode_record(1, &op).into_bytes());
+        assert!(matches!(Journal::open(Box::new(mem)), Err(CatalogError::Corrupt(_))));
+    }
+
+    // Fail either before the recovery marker's create is acknowledged or
+    // before the repaired snapshot. The old pair must not regain authority.
+    #[derive(Clone, Copy)]
+    enum RecoveryFailure {
+        FenceAck,
+        Snapshot,
+    }
+
+    struct RefuseRecoveryWrite(MemStore, RecoveryFailure);
+
+    impl Store for RefuseRecoveryWrite {
+        fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+            self.0.read(name)
+        }
+
+        fn write_atomic(&mut self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+            if name == SNAPSHOT && matches!(self.1, RecoveryFailure::Snapshot) {
+                return Err(std::io::Error::other("authored failure before recovery snapshot"));
+            }
+            self.0.write_atomic(name, bytes)
+        }
+
+        fn write_new_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> std::io::Result<u64> {
+            if name == TRANSFER_RECOVERY_FENCE && matches!(self.1, RecoveryFailure::FenceAck) {
+                // A drive can leave a named empty file before any content or
+                // acknowledgement makes it back to the caller.
+                self.0.write_new_with(name, &mut |_| Ok(()))?;
+                return Err(std::io::Error::other("authored failure after creating the empty recovery marker"));
+            }
+            self.0.write_new_with(name, fill)
+        }
+
+        fn append(&mut self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+            self.0.append(name, bytes)
+        }
+
+        fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
+            self.0.truncate(name, len)
+        }
+
+        fn remove(&mut self, name: &str) -> std::io::Result<()> {
+            self.0.remove(name)
+        }
+
+        fn describe(&self) -> String {
+            self.0.describe()
+        }
+    }
+
+    #[test]
+    fn interrupted_damaged_replay_keeps_recognized_fence_until_safe_snapshot() {
+        let mem = MemStore::default();
+        seed(&mem, VERSION, &pair());
+        mem.set(LOG, b"torn transfer recovery".to_vec());
+        assert!(Journal::open(Box::new(RefuseRecoveryWrite(mem.clone(), RecoveryFailure::Snapshot))).is_err());
+        assert_eq!(mem.get(TRANSFER_RECOVERY_FENCE).as_deref(), Some(TRANSFER_RECOVERY_MARKER));
+        assert!(mem.get(LOG).is_some());
+        let (journal, catalog, _) = Journal::open(Box::new(mem.clone())).unwrap();
+        assert_claims(&catalog, false);
+        assert!(mem.get(TRANSFER_RECOVERY_FENCE).is_none());
+        drop(journal);
+        let (_, catalog, _) = Journal::open(Box::new(mem)).unwrap();
+        assert_claims(&catalog, false);
+    }
+
+    #[test]
+    fn interrupted_marker_create_is_recognized_and_downgrade_recovers() {
+        let mem = MemStore::default();
+        seed(&mem, VERSION, &pair());
+        mem.set(LOG, b"torn transfer recovery".to_vec());
+        assert!(Journal::open(Box::new(RefuseRecoveryWrite(mem.clone(), RecoveryFailure::FenceAck))).is_err());
+        assert_eq!(mem.get(TRANSFER_RECOVERY_FENCE).as_deref(), Some(b"".as_slice()));
+        assert!(mem.get(LOG).is_some());
+        let (journal, catalog, _) = Journal::open(Box::new(mem.clone())).unwrap();
+        assert_claims(&catalog, false);
+        assert!(mem.get(TRANSFER_RECOVERY_FENCE).is_none());
+        drop(journal);
+        let (_, catalog, _) = Journal::open(Box::new(mem)).unwrap();
+        assert_claims(&catalog, false);
+    }
+
+    #[test]
+    fn unrecognized_or_orphaned_recovery_marker_refuses_without_removing() {
+        let mem = MemStore::default();
+        seed(&mem, VERSION, &pair());
+        mem.set(TRANSFER_RECOVERY_FENCE, b"foreign marker".to_vec());
+        assert!(matches!(Journal::open(Box::new(mem.clone())), Err(CatalogError::Corrupt(_))));
+        assert_eq!(mem.get(TRANSFER_RECOVERY_FENCE).as_deref(), Some(b"foreign marker".as_slice()));
+        let mem = MemStore::default();
+        mem.set(TRANSFER_RECOVERY_FENCE, TRANSFER_RECOVERY_MARKER.to_vec());
+        assert!(matches!(Journal::open(Box::new(mem.clone())), Err(CatalogError::Corrupt(_))));
+        assert_eq!(mem.get(TRANSFER_RECOVERY_FENCE).as_deref(), Some(TRANSFER_RECOVERY_MARKER));
+        assert!(mem.get(SNAPSHOT).is_none());
+    }
+
+    #[test]
+    fn selected_segmented_point_rewrites_retired_claims_and_keeps_marks() {
+        let mem = MemStore { folders: true, ..Default::default() };
+        let progress = Arc::default();
+        let policy = SnapshotPolicy { inline_settings: 0, ..Default::default() };
+        let (mut journal, _, _) =
+            Journal::open_with(Box::new(mem.clone()), policy, &progress, || Err(CatalogError::Invalid("fixture has no legacy denoise".into())))
+                .unwrap();
+        let catalog = pair();
+        journal.snapshot(&catalog).unwrap();
+        let text = mem.get(SNAPSHOT).unwrap();
+        assert!(Manifest::read(&text).is_ok(), "selected point must actually be segmented");
+        let name = segments::set_aside(journal.store.as_mut(), &text, journal.seq, None, now()).unwrap();
+        let preview = journal.preview_point(&name, &progress).unwrap();
+        assert_claims(&preview, true);
+        let restored = journal.restore(&catalog, &name, &progress).unwrap();
+        assert_claims(&restored, false);
+        drop(journal);
+        let (_, reopened, _) = Journal::open(Box::new(mem)).unwrap();
+        assert_claims(&reopened, false);
+    }
+
+    #[test]
+    fn external_old_point_restore_retires_positive_claims_durably() {
+        let mem = MemStore { folders: true, ..Default::default() };
+        let (mut journal, current, _) = Journal::open(Box::new(mem.clone())).unwrap();
+        let catalog = journal.restore_catalog(&current, pair()).unwrap();
+        assert_claims(&catalog, false);
+        drop(journal);
+        let (_, catalog, _) = Journal::open(Box::new(mem)).unwrap();
+        assert_claims(&catalog, false);
     }
 }
 

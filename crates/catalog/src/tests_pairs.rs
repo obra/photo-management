@@ -336,6 +336,97 @@ fn only_new_journals_start_with_pairs_enabled() {
     assert!(!report.created && !reopened.settings().pairs, "legacy omission is not permission to widen gestures");
 }
 
+/// A transferred pair is an exact reciprocal publication, with independent physical marks.
+fn verified_transfer_pair() -> [Photo; 2] {
+    let mut raw = file(1, "TRANSFER.NEF");
+    let mut jpeg = file(2, "TRANSFER.JPG");
+    for p in [&mut raw, &mut jpeg] {
+        p.capture_provenance = CaptureProvenance::RecordedMetadata;
+        p.meta.camera = "Fixture camera".into();
+    }
+    raw.rating = 5;
+    raw.flag = Flag::Pick;
+    jpeg.rating = 2;
+    jpeg.flag = Flag::Reject;
+    raw.transfer_exposure = Some(Box::new(TransferExposure { path: "/pics/TRANSFER.NEF".into(), peer: Some(jpeg.id) }));
+    jpeg.transfer_exposure = Some(Box::new(TransferExposure { path: "/pics/TRANSFER.JPG".into(), peer: Some(raw.id) }));
+    [raw, jpeg]
+}
+
+#[test]
+fn transfer_relink_authority_is_not_rewound_by_catalog_undo_or_cold_replay() {
+    let store = MemStore::new();
+    let (mut journal, mut c, _) = Journal::open(Box::new(store.clone())).unwrap();
+    let [raw, jpeg] = verified_transfer_pair();
+    let (a, b) = (raw.id, jpeg.id);
+    let add = Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(raw) }, Op::AddPhoto { photo: Box::new(jpeg) }] };
+    c.apply(add.clone()).unwrap();
+    journal.append(&[add]).unwrap();
+    assert_eq!(c.companion_of(b), Some(a));
+
+    // A failed outer transaction must leave the authority and the pair untouched.
+    let relink =
+        Op::Relink { id: b, file_name: "TRANSFER.JPG".into(), source: Source::File { path: "/pics/TRANSFER.JPG".into() }, format: None, kind: None };
+    assert!(c.apply(Op::Batch { ops: vec![relink.clone(), Op::SetRating { id: PhotoId(999), rating: 3 }] }).is_err());
+    assert_eq!(c.companion_of(b), Some(a));
+
+    // An explicit relink to the same pathname cannot prove the original owner is there.
+    let inverse = c.apply(relink.clone()).unwrap();
+    journal.append(&[relink]).unwrap();
+    assert!(c.companion_of(b).is_none());
+    c.apply(inverse.clone()).unwrap();
+    journal.append(&[inverse]).unwrap();
+    assert!(c.companion_of(b).is_none());
+    drop(journal);
+
+    let (mut journal, c, _) = Journal::open(Box::new(store.clone())).unwrap();
+    let assert_separate = |c: &Catalog| {
+        assert!(c.companion_of(b).is_none());
+        assert_eq!(shown(c, ""), vec![1, 2]);
+        let a = c.photo(a).unwrap();
+        let b = c.photo(b).unwrap();
+        assert_eq!((a.flag, a.rating, b.flag, b.rating), (Flag::Pick, 5, Flag::Reject, 2));
+        for p in [a, b] {
+            assert!(p.transfer_exposure.as_ref().is_some_and(|proof| proof.peer.is_none()));
+        }
+    };
+    assert_separate(&c);
+    journal.snapshot(&c).unwrap();
+    drop(journal);
+    let (_, c, _) = Journal::open(Box::new(store)).unwrap();
+    assert_separate(&c);
+}
+
+#[test]
+fn selected_transfer_dangling_peer_cannot_rejoin_on_numeric_id_reuse() {
+    let [raw, jpeg] = verified_transfer_pair();
+    let (a, b) = (raw.id, jpeg.id);
+    let mut c = library(vec![raw, jpeg]);
+    assert_eq!(c.companion_of(b), Some(a));
+    let inverse = c.apply(Op::RemovePhoto { id: b }).unwrap();
+    assert_eq!(c.retire_invalid_transfer_pairs(true), 1);
+    c.apply(inverse).unwrap();
+    assert_eq!(c.companion_of(b), None);
+    assert_eq!(shown(&c, ""), vec![1, 2]);
+    assert_eq!(c.retire_invalid_transfer_pairs(true), 1);
+}
+
+#[test]
+fn unproven_or_metadata_free_transfers_never_pair_but_legacy_add_does() {
+    let [raw, mut jpeg] = verified_transfer_pair();
+    jpeg.capture_provenance = CaptureProvenance::Unknown;
+    let mut c = library(vec![raw, jpeg]);
+    assert_eq!(c.companion_of(PhotoId(2)), None);
+    // An ordinary in-place arrival cannot borrow either transfer's destination name.
+    c.apply(Op::AddPhoto { photo: Box::new(file(3, "TRANSFER.HEIF")) }).unwrap();
+    assert_eq!(c.companion_of(PhotoId(3)), None);
+    let mut raw = file(4, "LEGACY.NEF");
+    let jpeg = file(5, "LEGACY.JPG");
+    raw.capture_provenance = CaptureProvenance::Unknown;
+    c.apply(Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(raw) }, Op::AddPhoto { photo: Box::new(jpeg) }] }).unwrap();
+    assert_eq!(c.companion_of(PhotoId(5)), Some(PhotoId(4)));
+}
+
 /// Both the journal replay and the compacted catalog must retain an explicit library choice.
 #[test]
 fn library_settings_survive_replay_and_snapshot() {

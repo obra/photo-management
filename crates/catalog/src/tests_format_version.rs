@@ -828,7 +828,7 @@ fn op_variants_are_versioned() {
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 1006;
+    const NEWEST_FIELDS: u32 = 1007;
     let newest = since(&Op::SetCullReceipt { receipt: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -2386,7 +2386,7 @@ fn cull_receipt_migration_and_replay_exact() {
     assert!(c.last_cull_receipt().is_some());
     j.snapshot_with_unlogged(&c, 1).unwrap();
     drop(j);
-    assert_eq!(snapshot_version(&files), 1006);
+    assert_eq!(snapshot_version(&files), u64::from(VERSION));
     let (mut j, mut c, _) = Journal::open(Box::new(files.clone())).unwrap();
     assert_eq!(c.last_cull_receipt().unwrap().decision_sequence, j.seq());
     assert_eq!(c.photo(id).unwrap().flag, Flag::Pick);

@@ -3,6 +3,159 @@ use super::files::{BrowsedFile, Seen, browsed_files_changed, expand_report_knowi
 use super::types::{FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, Kept, OnDeleted};
 use super::{HashMap, ListedFolders, MediaKind, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
+/// Source stem identity: exactly the same directory spelling and a Unicode file stem.
+fn transfer_source_key(path: &str) -> Option<(PathBuf, String)> {
+    let path = Path::new(path);
+    let stem = path.file_stem()?.to_str()?.to_owned();
+    (!stem.is_empty()).then(|| (path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf(), stem))
+}
+
+/// Require positive compatible facts in the retained file probes, BEFORE
+/// mutable XMP association or import metadata can fill in the missing evidence.
+/// These two temporary records never enter the catalog or allocate IDs.
+fn positive_probe_pair(a: (&str, &ProbeInfo), b: (&str, &ProbeInfo)) -> bool {
+    let photo = |(path, info): (&str, &ProbeInfo), id| {
+        let mut info = info.clone();
+        if !resolve_capture_provenance(&mut info, None) {
+            return None;
+        }
+        let mut p = Photo::new(PhotoId(id), Source::File { path: path.to_owned() }, "probe", &info.format, info.width, info.height, "");
+        p.kind = info.kind;
+        p.captured = info.captured;
+        p.capture_provenance = info.capture_provenance;
+        p.meta = info.meta;
+        Some(p)
+    };
+    photo(a, 1).zip(photo(b, 2)).is_some_and(|(a, b)| lightcraft_catalog::transfer_pair_compatible(&a, &b))
+}
+
+/// Admit a pre-metadata source pair only for the bounded ordinary Copy route.
+fn admitted_transfer_candidates(
+    mode: ImportMode,
+    opts: &ImportOptions,
+    todo: &[String],
+    probed: &[Result<ProbeInfo, String>],
+    asked: &[&str],
+    found: &[Option<PathBuf>],
+    cancel: &std::sync::atomic::AtomicBool,
+) -> HashMap<String, String> {
+    if mode == ImportMode::Copy
+        && opts.watch.is_none()
+        && !opts.convert_dng
+        && opts.rename.as_deref().is_none_or(|t| t.trim().is_empty())
+        && found.len() == asked.len()
+        && !cancel.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        let mut candidates = source_transfer_candidates(todo, probed);
+        // This bounded positive route admits no external sidecar association,
+        // including an associated packet that would later be unreadable.
+        // Remove both directions before the first file can be published.
+        for (path, sidecar) in asked.iter().zip(found) {
+            if sidecar.is_some()
+                && let Some(peer) = candidates.remove(*path)
+            {
+                candidates.remove(&peer);
+            }
+        }
+        candidates
+    } else {
+        HashMap::new()
+    }
+}
+
+/// For the first bounded slice, only a single raw and a single camera JPEG/HEIF in
+/// the same source directory in this batch qualify. A directory listing failure,
+/// extra candidate, or a source symlink makes the transfer unproven.
+fn source_transfer_candidates(todo: &[String], probed: &[Result<ProbeInfo, String>]) -> HashMap<String, String> {
+    let mut by_source: HashMap<(PathBuf, String), Vec<(&str, &ProbeInfo)>> = HashMap::new();
+    for (path, result) in todo.iter().zip(probed) {
+        if let (Some(key), Ok(info)) = (transfer_source_key(path), result) {
+            by_source.entry(key).or_default().push((path, info));
+        }
+    }
+    let mut directory_counts = HashMap::new();
+    let mut peers = HashMap::new();
+    for ((dir, stem), members) in by_source {
+        let [a, b] = members.as_slice() else { continue };
+        let is_picture = |info: &ProbeInfo| {
+            info.kind == MediaKind::Image && ["jpeg", "jpg", "heic", "heif", "hif"].iter().any(|f| info.format.eq_ignore_ascii_case(f))
+        };
+        if !((a.1.kind == MediaKind::Raw && is_picture(b.1)) || (b.1.kind == MediaKind::Raw && is_picture(a.1))) || !positive_probe_pair(*a, *b) {
+            continue;
+        }
+        if crate::import_move::is_symlink(Path::new(a.0)) || crate::import_move::is_symlink(Path::new(b.0)) {
+            continue;
+        }
+        let counts = directory_counts.entry(dir.clone()).or_insert_with(|| {
+            let mut counts = HashMap::<String, usize>::new();
+            for entry in std::fs::read_dir(&dir).ok()? {
+                let entry = entry.ok()?;
+                let path = entry.path();
+                if super::is_supported(&path) {
+                    let name = path.file_stem()?.to_str()?.to_lowercase();
+                    *counts.entry(name).or_default() += 1;
+                }
+            }
+            Some(counts)
+        });
+        if counts.as_ref().and_then(|counts| counts.get(&stem.to_lowercase())) != Some(&2) {
+            continue;
+        }
+        peers.insert(a.0.to_string(), b.0.to_string());
+        peers.insert(b.0.to_string(), a.0.to_string());
+    }
+    peers
+}
+
+/// One bounded import batch's ordinary Copy names. By source group is a
+/// reservation, not authority; only the exact successful pair can bind.
+#[derive(Default)]
+struct CopyNames {
+    by_source: HashMap<(PathBuf, (PathBuf, String)), String>,
+    occupied: HashMap<PathBuf, Option<std::collections::HashSet<String>>>,
+}
+
+fn occupied_copy_stems(dir: &Path) -> Option<std::collections::HashSet<String>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Default::default()),
+        Err(_) => return None,
+    };
+    let mut occupied = std::collections::HashSet::new();
+    for entry in entries {
+        let name = entry.ok()?.file_name().into_string().ok()?;
+        if let Some((stem, ext)) = name.rsplit_once('.') {
+            occupied.insert(stem.to_lowercase());
+            if ext.eq_ignore_ascii_case("xmp")
+                && let Some((base, _)) = stem.rsplit_once('.')
+            {
+                occupied.insert(base.to_lowercase());
+            }
+        }
+    }
+    Some(occupied)
+}
+
+/// Reserve a free destination stem across every extension for one source group.
+/// Other transfers in the batch cannot consume it. Disk publication remains
+/// exclusive; an external racing creator can force a safe, unpaired result.
+fn common_copy_name(path: &str, dir: &Path, names: &mut CopyNames) -> Option<String> {
+    let key = transfer_source_key(path)?;
+    let ext = Path::new(path).extension()?.to_str()?;
+    let own = Path::new(path).file_stem()?.to_str()?;
+    let key = (dir.to_path_buf(), key);
+    if let Some(stem) = names.by_source.get(&key) {
+        return Some(format!("{stem}.{ext}"));
+    }
+    let occupied = names.occupied.entry(dir.to_path_buf()).or_insert_with(|| occupied_copy_stems(dir)).as_mut()?;
+    let stem =
+        (0..100_000u32).map(|i| if i == 0 { own.to_string() } else { format!("{own}-{i}") }).find(|stem| !occupied.contains(&stem.to_lowercase()))?;
+    occupied.insert(stem.to_lowercase());
+    let name = format!("{stem}.{ext}");
+    names.by_source.insert(key, stem);
+    Some(name)
+}
+
 /// Import files/folders. See the module docs.
 pub fn import(s: &mut Session, paths: &[String], mode: ImportMode) -> crate::Result<ImportReport> {
     import_with(s, paths, &ImportOptions { mode, ..Default::default() })
@@ -93,6 +246,8 @@ pub struct Prepared {
     pub(super) held_paths: Option<Box<RestorePaths>>,
     /// Deleted DNGs whose input raw is being converted again in this batch.
     pub(super) regenerate: HashMap<String, PhotoId>,
+    /// Exact reciprocal source membership observed before these transfers, not destination names.
+    pub(super) transfer_candidates: HashMap<String, String>,
 }
 
 /// A relink must not claim another photo's file, even under a different name. Resolve
@@ -1236,6 +1391,50 @@ impl ImportJob {
         !self.copy_root.iter().chain(&self.lib_dir).any(|dir| crate::import_move::inside(Path::new(path), dir))
     }
 
+    /// Choose the transfer route after any earlier pending name-family transfer has completed.
+    /// The symbolic-link Keep receipt must precede its Copy transfer slot.
+    fn planned_transfer_how(
+        &self,
+        opts: &ImportOptions,
+        path: &str,
+        name: Option<String>,
+        own: String,
+        stems: &crate::sidecar::ImportStems,
+        plan: &mut Plan,
+    ) -> How {
+        if let Some(watch) = &opts.watch {
+            // The earlier copy can also have been added manually.
+            let previous = watch.previous(path).filter(|old| !matches!(self.by_path.get(&old.stored), Some((_, false, _))));
+            let calendar = matches!(opts.organize, super::Organize::ByDay | super::Organize::ByMonth | super::Organize::YearMonth);
+            How::Watched { previous, calendar }
+        } else if self.mode == ImportMode::Move && !crate::import_move::is_symlink(Path::new(path)) {
+            How::Place { name: name.unwrap_or(own), owns_stem: stems.owns(path) }
+        } else {
+            if self.mode == ImportMode::Move {
+                let reason = "a symbolic link: the file it points to was copied, the link and its target stay";
+                plan.slots.push(Slot::Item(PreparedItem::Kept(Kept { path: path.to_string(), reason: reason.into() })));
+            }
+            How::Copy { name }
+        }
+    }
+
+    /// Retain a completed restore check and its proven intact original, if any.
+    fn remember_restore_check(
+        out: &mut Prepared,
+        originals: &mut HashMap<String, (PhotoId, String)>,
+        path: &str,
+        id: PhotoId,
+        hash: &str,
+        check: Option<RestoreCheck>,
+    ) {
+        if let Some(check) = check {
+            if check.stamp.is_some() && check.content_matches == Some(true) {
+                originals.insert(path.to_string(), (id, hash.to_string()));
+            }
+            out.restore_checks.insert(id, check);
+        }
+    }
+
     /// [`ImportJob::prepare`] for files [`ImportJob::expand`] returned.
     pub fn prepare_files(&mut self, files: Vec<String>, cancel: &std::sync::atomic::AtomicBool) -> Prepared {
         use std::sync::atomic::Ordering::Relaxed;
@@ -1284,12 +1483,14 @@ impl ImportJob {
             .filter(|(_, p)| skipped && p.as_ref().is_ok_and(|i| i.content_hash.as_ref().is_some_and(|h| self.by_hash.contains_key(h))))
             .map(|(f, _)| f.as_str())
             .collect();
-        let mut found =
-            sidecars_of(&asked, cancel, |f| if known.contains(f) { None } else { self.listed.find_for_import(&stems, self.naming, f) }).into_iter();
+        let found = sidecars_of(&asked, cancel, |f| if known.contains(f) { None } else { self.listed.find_for_import(&stems, self.naming, f) });
         // Files are planned one by one, in order (duplicates, sidecars, names, folders); their
         // copies or moves — the slow part, reading and writing every byte and verifying it — are
         // collected and run on several threads (issue #367), then their outcomes take their places.
         let mut plan = Plan::default();
+        let mut pair_names = CopyNames::default();
+        out.transfer_candidates = admitted_transfer_candidates(mode, &opts, &todo, &probed, &asked, &found, cancel);
+        let mut found = found.into_iter();
         for (path, info) in todo.into_iter().zip(probed) {
             if cancel.load(Relaxed) {
                 out.cut_short = true;
@@ -1366,12 +1567,7 @@ impl ImportJob {
                         continue;
                     }
                 };
-                if let Some(check) = check {
-                    if check.stamp.is_some() && check.content_matches == Some(true) {
-                        originals.insert(path.clone(), (*id, hash.clone()));
-                    }
-                    out.restore_checks.insert(*id, check);
-                }
+                Self::remember_restore_check(&mut out, &mut originals, &path, *id, hash, check);
                 if regenerate {
                     out.regenerate.insert(hash.clone(), *id);
                     duplicate_of = None;
@@ -1427,7 +1623,7 @@ impl ImportJob {
                         // (the templates read no develop setting: `q`'s are dropped, so no profile list is needed)
                         crate::sidecar::merge_into(&mut q, sc, &[], &self.now);
                     }
-                    let name = if let Some(template) = opts.rename.as_deref().filter(|t| !t.trim().is_empty()) {
+                    let mut name = if let Some(template) = opts.rename.as_deref().filter(|t| !t.trim().is_empty()) {
                         let Some(seq) = self.seq else {
                             self.done.fetch_add(1, Relaxed);
                             plan.slots.push(Slot::Item(PreparedItem::Failed(
@@ -1456,20 +1652,13 @@ impl ImportJob {
                             break;
                         }
                     }
-                    let how = if let Some(watch) = &opts.watch {
-                        // The earlier copy can also have been added manually.
-                        let previous = watch.previous(&path).filter(|old| !matches!(self.by_path.get(&old.stored), Some((_, false, _))));
-                        let calendar = matches!(opts.organize, super::Organize::ByDay | super::Organize::ByMonth | super::Organize::YearMonth);
-                        How::Watched { previous, calendar }
-                    } else if mode == ImportMode::Move && !crate::import_move::is_symlink(Path::new(&path)) {
-                        How::Place { name: name.unwrap_or(own), owns_stem: stems.owns(&path) }
-                    } else {
-                        if mode == ImportMode::Move {
-                            let reason = "a symbolic link: the file it points to was copied, the link and its target stay";
-                            plan.slots.push(Slot::Item(PreparedItem::Kept(Kept { path: path.clone(), reason: reason.into() })));
-                        }
-                        How::Copy { name }
-                    };
+                    // The pair's first transfer chooses a stem free across all destination
+                    // extensions; its exact source peer can request that same stem.
+                    // A racing file still wins create_new; differing actual stems never prove a pair.
+                    if mode == ImportMode::Copy && name.is_none() && opts.watch.is_none() && !opts.convert_dng {
+                        name = common_copy_name(&path, &dir, &mut pair_names);
+                    }
+                    let how = self.planned_transfer_how(&opts, &path, name, own, &stems, &mut plan);
                     // Copy as DNG: the copied raw becomes a DNG (the copy is ours to replace)
                     let dng = opts.convert_dng && mode == ImportMode::Copy && info.kind == MediaKind::Raw && !info.format.eq_ignore_ascii_case("DNG");
                     plan.slots.push(Slot::Transfer);
