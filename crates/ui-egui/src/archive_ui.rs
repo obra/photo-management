@@ -3227,6 +3227,198 @@ mod native {
         }
 
         #[cfg(target_os = "linux")]
+        fn local_restore_receipt_fixture(root: &std::path::Path) -> (lightcraft_engine::Session, String) {
+            let mut session = lightcraft_engine::Session::new().with_fs();
+            session.open_library(root.join("library"), false).unwrap();
+            session.execute("library.xmpPreferences", &json!({"autoWrite":false})).unwrap();
+            session.execute("reads.pause", &json!({"on":true})).unwrap();
+            for (id, name, flag, rating) in [(1, "early-a.png", Flag::Pick, 5), (2, "early-b.png", Flag::Reject, 1)] {
+                let path = root.join(name);
+                let _ = camera_fixture(&path);
+                let mut photo =
+                    Photo::new(PhotoId(id), Source::File { path: path.to_string_lossy().into_owned() }, name, "PNG", 24, 16, "2026-01-01");
+                photo.flag = flag;
+                photo.rating = rating;
+                session.commit("Local historical receipt fixture", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+            }
+            session.execute("library.compact", &json!({})).unwrap();
+            let points = session.execute("library.backupPoints", &json!({})).unwrap();
+            let early: Vec<_> = points.as_array().unwrap().iter().filter(|p| p["photos"] == 2 && p["missing"] == 0).collect();
+            assert_eq!(early.len(), 1, "unique two-record historical point: {points}");
+            let early = early[0]["name"].as_str().unwrap().to_owned();
+
+            session.execute("photo.flag", &json!({"ids":[1],"flag":"reject"})).unwrap();
+            session.execute("photo.rate", &json!({"ids":[1],"rating":2})).unwrap();
+            session.execute("photo.flag", &json!({"ids":[2],"flag":"pick"})).unwrap();
+            session.execute("photo.rate", &json!({"ids":[2],"rating":4})).unwrap();
+            let path = root.join("current-c.png");
+            let _ = camera_fixture(&path);
+            let mut photo =
+                Photo::new(PhotoId(3), Source::File { path: path.to_string_lossy().into_owned() }, "current-c.png", "PNG", 24, 16, "2026-01-01");
+            photo.flag = Flag::Pick;
+            photo.rating = 3;
+            session.commit("New current record", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+            session.execute("library.select", &json!({"ids":[3]})).unwrap();
+            assert!(session.selection.ids.contains(&PhotoId(3)), "the current selection actually names record C");
+            session.execute("library.compact", &json!({})).unwrap();
+            (session, early)
+        }
+
+        #[cfg(target_os = "linux")]
+        fn assert_local_restore_marks(session: &lightcraft_engine::Session, rows: &[(u64, Flag, u64)]) {
+            assert_eq!(session.catalog.len(), rows.len(), "exact restored record count");
+            for (id, flag, rating) in rows {
+                let photo = session.catalog.photo(PhotoId(*id)).expect("the exact authored record survives");
+                assert_eq!((&photo.flag, photo.rating as u64), (flag, *rating), "independent marks of record {id}");
+            }
+            assert!(
+                session.selection.ids.iter().all(|id| session.catalog.photo(*id).is_some()),
+                "the selection may not refer to a record absent from the adopted catalog"
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        fn preview_local_restore_point(h: &mut Headless, point: &str, photos: usize) {
+            let t = Duration::from_secs(10);
+            if h.app.archive_ui.tab != Tab::Backups {
+                let r = h.request("ui.clickWidget", json!({"id":"archive:backups"}), t);
+                assert_eq!(r["ok"], true, "open real Backups section: {r}");
+            }
+            click_archive_control(h, "archive:listEarlier");
+            click_archive_control(h, &format!("archive:point:local:{point}"));
+            assert_eq!(h.app.archive_ui.point, point);
+            assert!(!h.app.archive_ui.point_external);
+            click_archive_control(h, "archive:previewPoint");
+            h.step();
+            h.step();
+            assert_eq!(h.app.archive_ui.point_result.as_ref().unwrap()["photos"], photos);
+            assert_eq!(h.app.archive_ui.tab, Tab::Backups, "preview remains in Backups");
+            assert!(!h.app.archive_ui.restore_confirm);
+            assert!(
+                !crate::control::widget_hit(&h.app, "archive:restorePoint").expect("actual restore control").enabled,
+                "preview alone cannot authorize replacement"
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        fn restore_local_point_after_preview(h: &mut Headless) {
+            let generation = h.app.session.library_generation();
+            click_archive_control(h, "archive:restoreConfirm");
+            assert!(h.app.archive_ui.restore_confirm);
+            click_archive_control(h, "archive:restorePoint");
+            h.step();
+            h.step();
+            assert_ne!(h.app.session.library_generation(), generation, "actual local restore adopts a new generation");
+            assert_eq!(h.app.ui.dialog, Some(Dialog::Archive), "successful restore must remain in Archive");
+            assert_eq!(h.app.archive_ui.generation, Some(h.app.session.library_generation()));
+        }
+
+        #[cfg(target_os = "linux")]
+        fn exact_local_kept_point(h: &mut Headless, photos: usize) -> String {
+            let points = h.app.session.execute("library.backupPoints", &json!({})).unwrap();
+            let kept: Vec<_> =
+                points.as_array().unwrap().iter().filter(|p| p["photos"] == photos && p["missing"] == 0 && p["kept"] == true).collect();
+            assert_eq!(kept.len(), 1, "exact pre-restore state is durably retained: {points}");
+            kept[0]["name"].as_str().unwrap().to_owned()
+        }
+
+        #[cfg(target_os = "linux")]
+        fn local_restore_visible_receipt(h: &mut Headless, records: usize, retained: &str) -> (bool, String) {
+            let count = format!("Restored catalog records: {records}");
+            let observe = |h: &Headless| {
+                let text = h.painted_text().join("\n");
+                // A list of historical points is not itself an acknowledgement.
+                // The filename may itself contain "kept"; only surrounding
+                // receipt text can establish the retained-state cue.
+                let exact_retained = h.painted_text().iter().any(|line| {
+                    let cue = line.replace(retained, "").to_lowercase();
+                    line.contains(retained) && (cue.contains("retained") || cue.contains("kept"))
+                });
+                let visible = h.app.archive_ui.tab == Tab::Backups
+                    && text.contains(&count)
+                    && exact_retained
+                    && crate::control::widget_hit(&h.app, "archive:listEarlier").is_some()
+                    && !text.contains("Backup point verified.");
+                (visible, text)
+            };
+            let first = observe(h);
+            if !first.0 {
+                return first;
+            }
+            // The immediate receipt must survive actually reaching the
+            // next-step control through real scroll and visible geometry.
+            let generation = h.app.session.library_generation();
+            reveal_archive_control(h, "archive:listEarlier");
+            assert_eq!(h.app.session.library_generation(), generation, "reaching the next step does not replace the catalog");
+            let reachable = crate::control::widget_hit(&h.app, "archive:listEarlier").is_some_and(|hit| hit.enabled);
+            let (still_visible, after) = observe(h);
+            (reachable && still_visible, format!("Initial frame:\n{}\nAfter reaching earlier points:\n{after}", first.1))
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn previewing_a_local_point_leaves_current_records_and_generation_in_place() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (session, early) = local_restore_receipt_fixture(tmp.path());
+            let mut h = Headless::new(LightcraftApp::new(session, Services::default()), [1400.0, 900.0], 1.0);
+            h.app.run("archive.open", json!({})).unwrap();
+            assert!(h.settle(Duration::from_secs(10)));
+            let generation = h.app.session.library_generation();
+            preview_local_restore_point(&mut h, &early, 2);
+            assert_eq!(h.app.session.library_generation(), generation, "preview does not replace the current catalog");
+            assert!(h.app.session.selection.ids.contains(&PhotoId(3)));
+            assert_local_restore_marks(&h.app.session, &[(1, Flag::Reject, 2), (2, Flag::Pick, 4), (3, Flag::Pick, 3)]);
+            assert!(h.app.archive_ui.restore_receipt.is_none(), "a preview is not a restore receipt");
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn local_restore_receipt_names_the_exact_kept_catalog_and_survives_generation_change() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (session, early) = local_restore_receipt_fixture(tmp.path());
+            let mut h = Headless::new(LightcraftApp::new(session, Services::default()), [1400.0, 900.0], 1.0);
+            h.app.run("archive.open", json!({})).unwrap();
+            assert!(h.settle(Duration::from_secs(10)));
+            assert_local_restore_marks(&h.app.session, &[(1, Flag::Reject, 2), (2, Flag::Pick, 4), (3, Flag::Pick, 3)]);
+
+            preview_local_restore_point(&mut h, &early, 2);
+            restore_local_point_after_preview(&mut h);
+            assert_local_restore_marks(&h.app.session, &[(1, Flag::Pick, 5), (2, Flag::Reject, 1)]);
+            assert!(h.app.session.catalog.photo(PhotoId(3)).is_none());
+            let kept_current = exact_local_kept_point(&mut h, 3);
+            let first = local_restore_visible_receipt(&mut h, 2, &kept_current);
+
+            // Continue by the actual section navigation even when the first
+            // receipt is missing. This lets a RED prove both restores succeed
+            // semantically and demonstrates the exact retained point is usable.
+            preview_local_restore_point(&mut h, &kept_current, 3);
+            restore_local_point_after_preview(&mut h);
+            assert_local_restore_marks(&h.app.session, &[(1, Flag::Reject, 2), (2, Flag::Pick, 4), (3, Flag::Pick, 3)]);
+            let kept_early = exact_local_kept_point(&mut h, 2);
+            assert_ne!(kept_early, kept_current);
+            let second = local_restore_visible_receipt(&mut h, 3, &kept_early);
+
+            // Neither receipt may leak into an unrelated library with a new
+            // generation. Do this before the final semantic receipt assertions.
+            h.app.session.open_library(tmp.path().join("unrelated"), false).unwrap();
+            h.step();
+            h.step();
+            assert!(h.app.archive_ui.restore_receipt.is_none());
+            assert!(
+                !h.painted_text()
+                    .iter()
+                    .any(|line| line.contains("Restored catalog records") || line.contains(&kept_current) || line.contains(&kept_early))
+            );
+
+            assert!(
+                first.0 && second.0,
+                "both successful local restores must visibly acknowledge count and exact retained point:\nEARLY:\n{}\nCURRENT:\n{}",
+                first.1,
+                second.1
+            );
+        }
+
+        #[cfg(target_os = "linux")]
         #[test]
         fn replaced_copy_before_catalog_commit_cannot_acquire_quarantine_facts() {
             use lightcraft_engine::import::{ImportJob, ImportMode, ImportOptions, Organize, commit_prepared};

@@ -318,4 +318,320 @@ mod tests {
         assert!(sum(&captions) < sum(&bright), "captions absent from PDF pixels");
         assert_eq!((plain.width, plain.height), (1240, 1754));
     }
+
+    const CAPTION_WITNESS_NAMES: [&str; 10] = [
+        "01-Market-landscape.jpg",
+        "02-Studio-portrait.png",
+        "03-Square-details.jpg",
+        "04-Panorama.png",
+        "05-Tall-sign.jpg",
+        "06-Four-thirds.jpg",
+        "07-EXIF-rotate.jpg",
+        "08-Three-two.png",
+        "2027-01-01-street-photography-session-ALPHA-Houston-edit-candidate-final.jpg",
+        "2027-01-01-street-photography-session-BETA-Houston-edit-candidate-final.jpg",
+    ];
+
+    // ALPHA/BETA occupy the same absolute raster cell, on different pages.
+    // This prevents identical glyphs from appearing different solely because
+    // of JPEG block alignment. Both are landscape here to keep their photo
+    // pixels well away from the caption. The other eight vary in aspect.
+    const CAPTION_WITNESS_ORDER: [usize; 10] = [8, 0, 1, 2, 3, 4, 9, 5, 6, 7];
+
+    fn caption_witness_dimensions(index: usize) -> (usize, usize) {
+        [(720, 480), (480, 720), (600, 600), (850, 360), (360, 850), (720, 540), (630, 420), (630, 420), (800, 450), (800, 450)][index]
+    }
+
+    fn caption_witness_pixel(x: usize, y: usize, w: usize, h: usize, index: usize) -> [u8; 4] {
+        let marker = w.min(h) / 10;
+        let inset = 3;
+        let left = (inset..inset + marker).contains(&x);
+        let right = (w - inset - marker..w - inset).contains(&x);
+        let top = (inset..inset + marker).contains(&y);
+        let bottom = (h - inset - marker..h - inset).contains(&y);
+        match (left, right, top, bottom) {
+            (true, _, true, _) => [240, 12, 12, 255],
+            (_, true, true, _) => [12, 240, 12, 255],
+            (true, _, _, true) => [12, 12, 240, 255],
+            (_, true, _, true) => [240, 240, 12, 255],
+            _ => {
+                // Every photograph also has its own neutral center. Its
+                // luminance rank (not original bytes) witnesses ID order.
+                let gray = 35 + index as u8 * 20;
+                [gray, gray, gray, 255]
+            }
+        }
+    }
+
+    fn caption_witness_file(path: &std::path::Path, index: usize) {
+        let (w, h) = caption_witness_dimensions(index);
+        let img = Rgba8::from_fn(w, h, |x, y| caption_witness_pixel(x, y, w, h, index));
+        let image = lightcraft_codecs::EncodeImage::rgba8(&img);
+        let bytes = if path.extension().and_then(|e| e.to_str()) == Some("png") {
+            lightcraft_codecs::encode_png(&image, &Default::default()).unwrap()
+        } else {
+            let exif = (index == 6).then(|| {
+                lightcraft_meta::write_exif(&lightcraft_meta::Metadata {
+                    orientation: Some(lightcraft_meta::Orientation::Rotate90),
+                    ..Default::default()
+                })
+            });
+            lightcraft_codecs::encode_jpeg(
+                &image,
+                96,
+                Default::default(),
+                &lightcraft_codecs::EncodeMeta { exif: exif.as_deref(), ..Default::default() },
+            )
+            .unwrap()
+        };
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn caption_witness_import(base: &std::path::Path) -> (Session, [u64; 10]) {
+        let input = base.join("input");
+        std::fs::create_dir_all(&input).unwrap();
+        let paths: Vec<_> = CAPTION_WITNESS_NAMES.iter().map(|name| input.join(name)).collect();
+        for (i, path) in paths.iter().enumerate() {
+            caption_witness_file(path, i);
+        }
+        let mut s = Session::new().with_fs();
+        s.open_library(base.join("library"), false).unwrap();
+        s.execute("library.xmpPreferences", &json!({"autoWrite":false})).unwrap();
+        s.execute("reads.pause", &json!({"on":true})).unwrap();
+        let imported = s.execute("library.import", &json!({"paths":paths,"mode":"add"})).unwrap();
+        assert_eq!(imported["imported"].as_array().unwrap().len(), 10, "{imported}");
+        assert_eq!(imported["failed"], json!([]), "{imported}");
+        assert_eq!(imported["duplicates"], json!([]), "{imported}");
+        let ids = std::array::from_fn(|index| s.catalog.photos().find(|p| p.file_name == CAPTION_WITNESS_NAMES[index]).unwrap().id.0);
+        (s, ids)
+    }
+
+    // The native Quick PDF writer has one DCTDecode stream per page. Read its
+    // declared stream length rather than guessing an EOI marker in the bytes.
+    // This is a raster-pdf witness only, not a searchable PDF text contract.
+    fn caption_witness_pdf_pages(bytes: &[u8], l: &Layout) -> Vec<Rgba8> {
+        let marker = b"/Filter /DCTDecode /Length ";
+        let stream = b" >>\nstream\n";
+        let mut pos = 0;
+        let mut pages = Vec::new();
+        while let Some(at) = bytes[pos..].windows(marker.len()).position(|v| v == marker) {
+            let after = pos + at + marker.len();
+            let end = bytes[after..].windows(stream.len()).position(|v| v == stream).unwrap() + after;
+            let len = std::str::from_utf8(&bytes[after..end]).unwrap().parse::<usize>().unwrap();
+            let start = end + stream.len();
+            let finish = start.checked_add(len).unwrap();
+            let jpg = bytes.get(start..finish).expect("declared PDF image stream");
+            assert!(jpg.starts_with(&[0xff, 0xd8]) && jpg.ends_with(&[0xff, 0xd9]));
+            pages.push(lightcraft_codecs::decode(jpg, Default::default()).unwrap().to_srgb8());
+            pos = finish;
+        }
+        assert_eq!(pages.len(), 2);
+        let (w, h) = l.points;
+        let media = format!("/MediaBox [0 0 {w:.2} {h:.2}]");
+        assert_eq!(bytes.windows(media.len()).filter(|w| *w == media.as_bytes()).count(), 2);
+        for page in &pages {
+            assert_eq!((page.width, page.height), (l.width, l.height));
+        }
+        pages
+    }
+
+    fn caption_witness_export(s: &mut Session, ids: &[u64], path: &std::path::Path, paper: &str, captions: bool) -> Vec<Rgba8> {
+        assert!(!path.exists(), "fresh test-only destination");
+        let receipt = s
+            .execute("export.contactSheet", &json!({"path":path,"ids":ids,"paper":paper,"landscape":false,"columns":2,"rows":3,"captions":captions}))
+            .unwrap();
+        assert_eq!(receipt["path"], path.to_string_lossy().as_ref(), "{receipt}");
+        assert_eq!(receipt["pages"], 2, "{receipt}");
+        assert_eq!(receipt["photos"], 10, "{receipt}");
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(receipt["bytes"].as_u64(), Some(bytes.len() as u64), "{receipt}");
+        let l = Options { paper: paper.into(), columns: 2, rows: 3, ..Default::default() }.layout().unwrap();
+        caption_witness_pdf_pages(&bytes, &l)
+    }
+
+    fn caption_witness_slot(i: usize, l: &Layout) -> (usize, usize, usize) {
+        let slot = i % 6;
+        (i / 6, 60 + slot % 2 * l.cell_w, 60 + slot / 2 * l.cell_h)
+    }
+
+    fn caption_witness_marker(p: [u8; 4]) -> Option<usize> {
+        let [r, g, b, _] = p;
+        match (r > 145, g > 145, b > 145, r < 105, g < 105, b < 105) {
+            (true, _, _, _, true, true) => Some(0),
+            (_, true, _, true, _, true) => Some(1),
+            (_, _, true, true, true, _) => Some(2),
+            (true, true, _, _, _, true) => Some(3),
+            _ => None,
+        }
+    }
+
+    fn caption_witness_fit_slot(pages: &[Rgba8], l: &Layout, i: usize) -> u8 {
+        let (page, x, y) = caption_witness_slot(i, l);
+        let p = &pages[page];
+        let mut corners = [0usize; 4];
+        for row in y..y + l.cell_h - 40 {
+            for col in x..x + l.cell_w {
+                if let Some(marker) = caption_witness_marker(p.data[row * p.width + col]) {
+                    corners[marker] += 1;
+                }
+            }
+        }
+        assert!(corners.iter().all(|&count| count >= 16), "slot {} lost a unique corner marker: {corners:?}", i + 1);
+        p.data[(y + (l.cell_h - 40) / 2) * p.width + x + l.cell_w / 2][0]
+    }
+
+    fn caption_witness_fit_and_order(pages: &[Rgba8], l: &Layout, order: &[usize; 10]) {
+        // Each of forty source corner markers is unique within its cell.
+        // The neutral center rank confirms the explicit ID order, including
+        // the two photographs whose captions are compared across pages.
+        let mut center = [0; 10];
+        for (i, &index) in order.iter().enumerate() {
+            center[index] = caption_witness_fit_slot(pages, l, i);
+        }
+        assert!(center.windows(2).all(|p| p[0] < p[1]), "the output centers did not follow the ten authored ID ranks: {center:?}");
+    }
+
+    struct CaptionWitnessInk {
+        width: usize,
+        height: usize,
+        ink: Vec<bool>,
+    }
+
+    impl CaptionWitnessInk {
+        fn from_region(image: &Rgba8, x: usize, y: usize, width: usize, height: usize) -> Self {
+            let mut ink = Vec::with_capacity(width * height);
+            for row in y..y + height {
+                ink.extend(image.data[row * image.width + x..row * image.width + x + width].iter().map(|p| p[0..3].iter().all(|&v| v < 145)));
+            }
+            Self { width, height, ink }
+        }
+
+        fn count(&self) -> usize {
+            self.ink.iter().filter(|&&on| on).count()
+        }
+
+        // The glyph result is what is compared, not file bytes or hashes.
+        fn different_pixels(&self, other: &Self) -> usize {
+            assert_eq!((self.width, self.height), (other.width, other.height));
+            self.ink.iter().zip(&other.ink).filter(|(a, b)| a != b).count()
+        }
+    }
+
+    fn caption_witness_ink(pages: &[Rgba8], l: &Layout, i: usize) -> CaptionWitnessInk {
+        let (page, x, y) = caption_witness_slot(i, l);
+        CaptionWitnessInk::from_region(&pages[page], x + 8, y + l.cell_h - 36, l.cell_w - 16, 28)
+    }
+
+    fn caption_witness_short_reference(name: &str, width: usize) -> CaptionWitnessInk {
+        let mut reference = Rgba8::filled(width, 28, [255; 4]);
+        draw_watermark(
+            &mut reference,
+            &Watermark {
+                text: name.into(),
+                size: 0.5,
+                opacity: 1.0,
+                anchor: Anchor::Center,
+                inset_x: 0.0,
+                inset_y: 0.0,
+                color: [32; 3],
+                shadow: false,
+                ..Default::default()
+            },
+        );
+        CaptionWitnessInk::from_region(&reference, 0, 0, width, 28)
+    }
+
+    fn caption_witness_short_name_visible(actual: &CaptionWitnessInk, reference: &CaptionWitnessInk) -> bool {
+        assert_eq!((actual.width, actual.height), (reference.width, reference.height));
+        let expected: Vec<_> =
+            reference.ink.iter().enumerate().filter_map(|(i, on)| on.then_some((i % reference.width, i / reference.width))).collect();
+        let left = expected.iter().map(|p| p.0).min().unwrap();
+        let right = expected.iter().map(|p| p.0).max().unwrap();
+        let width = right - left + 1;
+        // Match the literal short filename anywhere in the band. This lets
+        // a future stable sequence prefix coexist with the readable name.
+        (0..=actual.width - width).any(|start| {
+            let overlap = expected.iter().filter(|&&(x, y)| actual.ink[y * actual.width + start + x - left]).count();
+            let actual_ink = (0..actual.height)
+                .map(|row| actual.ink[row * actual.width + start..row * actual.width + start + width].iter().filter(|&&on| on).count())
+                .sum::<usize>();
+            overlap * 100 >= expected.len() * 85 && overlap * 100 >= actual_ink * 85
+        })
+    }
+
+    fn caption_witness_assert_short_and_disabled(visible: &[Rgba8], hidden: &[Rgba8], l: &Layout) {
+        // A short ordinary caption is genuinely rasterized, not just
+        // announced by a progress callback or present in catalog metadata.
+        let short = caption_witness_ink(visible, l, 1);
+        let reference = caption_witness_short_reference(CAPTION_WITNESS_NAMES[0], short.width);
+        assert!(short.count() > 50);
+        assert!(caption_witness_short_name_visible(&short, &reference), "short caption glyphs no longer show the full filename");
+        for i in [0, 1, 6] {
+            assert!(caption_witness_ink(hidden, l, i).count() <= 2, "captions disabled but label pixels remain in slot {}", i + 1);
+        }
+    }
+
+    fn caption_witness_assert_stable(repeat: &[Rgba8], l: &Layout, alpha: &CaptionWitnessInk, beta: &CaptionWitnessInk) {
+        for (i, ink) in [(0, alpha), (6, beta)] {
+            let later = caption_witness_ink(repeat, l, i);
+            assert!(ink.different_pixels(&later) <= 2, "same sheet/order produced an unstable label in slot {}", i + 1);
+        }
+    }
+
+    fn caption_witness_assert_distinct(alpha: &CaptionWitnessInk, beta: &CaptionWitnessInk) {
+        assert!(alpha.count() > 50 && beta.count() > 50, "both long filenames must actually have visible glyphs");
+        // Eight strong-ink pixels of margin against minor JPEG artifacts.
+        // A stable ID/sequence or a collision-aware filename may satisfy it.
+        let different = alpha.different_pixels(beta);
+        assert!(
+            different >= 8,
+            "two independent long names are visually indistinguishable in their captions: {different} dark-glyph pixels differ; {} / {}",
+            CAPTION_WITNESS_NAMES[8],
+            CAPTION_WITNESS_NAMES[9]
+        );
+    }
+
+    #[test]
+    fn native_quick_contact_sheet_keeps_long_captions_distinguishable_and_photos_fit() {
+        let root = crate::tests::TestDir::new("contact-caption-collision");
+        let base = std::fs::canonicalize(&*root).unwrap();
+        let (mut s, native_ids) = caption_witness_import(&base);
+        let ids = CAPTION_WITNESS_ORDER.map(|i| native_ids[i]);
+        let l = Options { paper: "letter".into(), columns: 2, rows: 3, ..Default::default() }.layout().unwrap();
+        assert_eq!((l.width, l.height), (1275, 1650));
+        let visible = caption_witness_export(&mut s, &ids, &base.join("with-captions.pdf"), "letter", true);
+        let hidden = caption_witness_export(&mut s, &ids, &base.join("no-captions.pdf"), "letter", false);
+        let repeat = caption_witness_export(&mut s, &ids, &base.join("repeat-captions.pdf"), "letter", true);
+        caption_witness_fit_and_order(&visible, &l, &CAPTION_WITNESS_ORDER);
+        caption_witness_assert_short_and_disabled(&visible, &hidden, &l);
+
+        let alpha = caption_witness_ink(&visible, &l, 0);
+        let beta = caption_witness_ink(&visible, &l, 6);
+        caption_witness_assert_stable(&repeat, &l, &alpha, &beta);
+        s.close_library().unwrap();
+
+        // Late guard across the same cell on different pages. All forty
+        // corner markers, two Letter pages, order, short label and no-label
+        // controls have already been witnessed. Old middle ellipsis failed.
+        caption_witness_assert_distinct(&alpha, &beta);
+    }
+
+    #[test]
+    fn native_quick_contact_sheet_disambiguates_long_captions_on_the_same_page() {
+        let root = crate::tests::TestDir::new("contact-caption-same-page");
+        let base = std::fs::canonicalize(&*root).unwrap();
+        let (mut s, ids) = caption_witness_import(&base);
+        let l = Options { paper: "a4".into(), columns: 2, rows: 3, ..Default::default() }.layout().unwrap();
+        assert_eq!((l.width, l.height), (1240, 1754));
+        // A4's 560px cell width is a multiple of the 16px JPEG MCU.
+        // Names 9 and 10 are adjacent on page two, same raster alignment,
+        // so a page-only prefix cannot falsely solve this collision.
+        assert_eq!(l.cell_w % 16, 0);
+        let pages = caption_witness_export(&mut s, &ids, &base.join("ordered-captions.pdf"), "a4", true);
+        caption_witness_fit_and_order(&pages, &l, &std::array::from_fn(|i| i));
+        let alpha = caption_witness_ink(&pages, &l, 8);
+        let beta = caption_witness_ink(&pages, &l, 9);
+        s.close_library().unwrap();
+        caption_witness_assert_distinct(&alpha, &beta);
+    }
 }

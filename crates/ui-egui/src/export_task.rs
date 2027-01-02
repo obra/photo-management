@@ -575,6 +575,191 @@ mod contact_sheet_tests {
         assert_eq!(result["files"][0]["photos"], 1);
     }
 
+    type DelayedSheetPicker = Arc<Mutex<Vec<(PickRequest, std::sync::mpsc::Sender<Vec<String>>)>>>;
+    type SheetWrites = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+    fn delayed_sheet_app(session: lightcraft_engine::Session) -> (LightcraftApp, DelayedSheetPicker, SheetWrites) {
+        let asked: DelayedSheetPicker = Default::default();
+        let recorded = asked.clone();
+        let written: SheetWrites = Default::default();
+        let captured = written.clone();
+        let services = crate::Services {
+            picker: Some(Box::new(move |request| {
+                let (tx, rx) = channel();
+                recorded.lock().unwrap().push((request, tx));
+                Ok(rx)
+            })),
+            write_shared: Some(Arc::new(move |path, data| {
+                captured.lock().unwrap().push((path.to_string(), data.to_vec()));
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        (LightcraftApp::new(session, services), asked, written)
+    }
+
+    fn import_sheet_colour(session: &mut lightcraft_engine::Session, dir: &std::path::Path, name: &str, colour: [u8; 4]) -> u64 {
+        let path = dir.join(name);
+        let image = lightcraft_raster::Rgba8::filled(96, 64, colour);
+        let opts = ExportOptions { format: lightcraft_engine::export::ExportFormat::Png, ..Default::default() };
+        std::fs::write(&path, lightcraft_engine::export::encode_image(&image, &opts).unwrap()).unwrap();
+        session.execute("library.import", &json!({"paths": [path.to_string_lossy()], "mode": "add"})).unwrap();
+        session.catalog.photos().find(|photo| photo.file_name == name).unwrap_or_else(|| panic!("fixture not imported: {name}")).id.0
+    }
+
+    fn choose_sheet_photos(app: &mut LightcraftApp, ids: &[u64]) -> Vec<u64> {
+        app.session.execute("library.select", &json!({"ids": ids, "active": ids[0]})).unwrap();
+        let selected: Vec<_> = app.session.selected().iter().map(|id| id.0).collect();
+        assert_eq!(selected.len(), ids.len());
+        assert!(ids.iter().all(|id| selected.contains(id)), "wrong selection: {selected:?}");
+        assert!(app.session.targets(&json!({})).is_ok(), "fixture selection must be settled");
+        selected
+    }
+
+    fn confirm_delayed_sheet(app: &mut LightcraftApp, asked: &DelayedSheetPicker, written: &SheetWrites) {
+        app.run("dialog.contactSheet", json!({})).unwrap();
+        let Some(Dialog::ContactSheet { options }) = app.ui.dialog.as_mut() else { panic!("no contact sheet settings") };
+        options.paper = "letter".into();
+        options.landscape = true;
+        options.columns = 2;
+        options.rows = 1;
+        options.captions = false;
+        let dialog = app.ui.dialog.take().unwrap();
+        crate::panels::dialogs::confirm_dialog(app, &dialog).unwrap();
+        let ctx = egui::Context::default();
+        crate::pick::poll(app, &ctx); // This empty receiver must remain pending, not begin export.
+        assert_eq!(app.pending_picks.len(), 1);
+        assert!(app.export.is_none());
+        assert!(app.last_export_result.is_none());
+        assert!(written.lock().unwrap().is_empty());
+        let asks = asked.lock().unwrap();
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].0.kind, PickKind::Save);
+        assert_eq!(asks[0].0.file_name.as_deref(), Some("Contact Sheet.pdf"));
+    }
+
+    fn release_sheet_picker(app: &mut LightcraftApp, asked: &DelayedSheetPicker, path: &str) {
+        asked.lock().unwrap()[0].1.send(vec![path.into()]).unwrap();
+        let ctx = egui::Context::default();
+        crate::pick::poll(app, &ctx);
+        assert!(app.pending_picks.is_empty());
+        // Drain the real worker even when the expected outcome is refusal: on RED the stale
+        // request may have started one, so retain its observable result before asserting.
+        let deadline = Instant::now() + Duration::from_secs(300);
+        while app.export.is_some() {
+            poll(app, &ctx);
+            assert!(Instant::now() < deadline, "contact sheet worker did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn decoded_sheet_page(pdf: &[u8]) -> lightcraft_raster::Rgba8 {
+        assert!(pdf.starts_with(b"%PDF-1.4"));
+        let text = String::from_utf8_lossy(pdf);
+        assert!(text.contains("/Count 1 /Kids [3 0 R]"));
+        assert!(text.contains("/MediaBox [0 0 792.00 612.00]"));
+        // Use the image object's declared length, not an accidental JPEG marker in a PDF header.
+        let tag = b"/Filter /DCTDecode /Length ";
+        let n = pdf.windows(tag.len()).position(|window| window == tag).expect("missing PDF image stream") + tag.len();
+        let tail = &pdf[n..];
+        let sep = b" >>\nstream\n";
+        let at = tail.windows(sep.len()).position(|window| window == sep).expect("missing PDF image stream start");
+        let size = std::str::from_utf8(&tail[..at]).unwrap().parse::<usize>().unwrap();
+        let start = n + at + sep.len();
+        let end = start + size;
+        assert!(pdf[end..].starts_with(b"\nendstream"));
+        let page = lightcraft_codecs::decode(&pdf[start..end], Default::default()).unwrap().to_srgb8();
+        assert_eq!((page.width, page.height), (1650, 1275));
+        page
+    }
+
+    fn assert_sheet_contains_confirmed_pair(app: &LightcraftApp, written: &SheetWrites, path: &str, confirmed: &[u64], pair: &[u64; 2]) {
+        let result = app.last_export_result.as_ref().unwrap_or_else(|| panic!("confirmed sheet was not exported: {:?}", app.ui.toast));
+        assert_eq!(result["cancelled"], false);
+        assert_eq!(result["files"].as_array().unwrap().len(), 1);
+        assert_eq!(result["files"][0]["path"], path);
+        assert_eq!(result["files"][0]["contactSheet"], true);
+        assert_eq!(result["files"][0]["pages"], 1);
+        assert_eq!(result["files"][0]["photos"], 2);
+        let writes = written.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].0, path);
+        let page = decoded_sheet_page(&writes[0].1);
+        // Letter landscape, 2 columns x 1 row: 60 px margins, centered image area
+        // excluding 40 px caption reserve (even with captions disabled).
+        let cell_w = (page.width - 120) / 2;
+        let cy = 60 + (page.height - 120 - 40) / 2;
+        for (slot, id) in confirmed.iter().enumerate() {
+            let cx = 60 + slot * cell_w + cell_w / 2;
+            let [r, g, b, _] = page.data[cy * page.width + cx].map(i32::from);
+            let wanted = pair.iter().position(|candidate| candidate == id).unwrap();
+            let rgb = [r, g, b];
+            assert!(
+                rgb[wanted] > rgb[(wanted + 1) % 3] + 60 && rgb[wanted] > rgb[(wanted + 2) % 3] + 60,
+                "PDF slot {slot} for confirmed photo {id} contains {rgb:?}, expected dominant channel {wanted} (red/green, never the later blue/yellow selection)"
+            );
+        }
+    }
+
+    fn delayed_sheet_selection_case(swap: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = lightcraft_engine::Session::new().with_fs();
+        session.open_library(dir.path().join("catalog"), false).unwrap();
+        let pair = [
+            import_sheet_colour(&mut session, dir.path(), "red.png", [225, 15, 15, 255]),
+            import_sheet_colour(&mut session, dir.path(), "green.png", [15, 225, 15, 255]),
+        ];
+        let other = [
+            import_sheet_colour(&mut session, dir.path(), "blue.png", [15, 15, 225, 255]),
+            import_sheet_colour(&mut session, dir.path(), "yellow.png", [225, 225, 15, 255]),
+        ];
+        assert_eq!(session.catalog.photos().count(), 4);
+        assert!(pair.iter().all(|id| !other.contains(id)));
+        let (mut app, asked, written) = delayed_sheet_app(session);
+        let confirmed = choose_sheet_photos(&mut app, &pair);
+        confirm_delayed_sheet(&mut app, &asked, &written);
+        let after = if swap { choose_sheet_photos(&mut app, &other) } else { confirmed.clone() };
+        let path = dir.path().join("proof.pdf").to_string_lossy().into_owned();
+        release_sheet_picker(&mut app, &asked, &path);
+        let selected: Vec<_> = app.session.selected().iter().map(|id| id.0).collect();
+        assert_eq!(selected, after, "export must not change the live selection");
+        assert_sheet_contains_confirmed_pair(&app, &written, &path, &confirmed, &pair);
+    }
+
+    #[test]
+    fn delayed_contact_sheet_preserves_confirmed_selection_when_count_stays_the_same() {
+        delayed_sheet_selection_case(true);
+    }
+
+    #[test]
+    fn delayed_contact_sheet_with_unchanged_selection_exports_confirmed_pair() {
+        delayed_sheet_selection_case(false);
+    }
+
+    #[test]
+    fn delayed_contact_sheet_cannot_publish_from_another_library_with_the_same_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = lightcraft_engine::Session::new().with_fs();
+        session.open_library(dir.path().join("catalog-a"), false).unwrap();
+        let id = import_sheet_colour(&mut session, dir.path(), "a-red.png", [225, 15, 15, 255]);
+        let (mut app, asked, written) = delayed_sheet_app(session);
+        choose_sheet_photos(&mut app, &[id]);
+        let generation = app.session.library_generation();
+        confirm_delayed_sheet(&mut app, &asked, &written);
+        app.session.open_library(dir.path().join("catalog-b"), false).unwrap();
+        let reused = import_sheet_colour(&mut app.session, dir.path(), "b-blue.png", [15, 15, 225, 255]);
+        assert_eq!(reused, id, "test must reuse the old photo number in another library");
+        assert_ne!(app.session.library_generation(), generation);
+        choose_sheet_photos(&mut app, &[reused]);
+        let path = dir.path().join("stale.pdf").to_string_lossy().into_owned();
+        release_sheet_picker(&mut app, &asked, &path);
+        assert!(written.lock().unwrap().is_empty(), "stale picker published a document from the wrong library");
+        assert!(app.last_export_result.is_none(), "stale request must not report a successful export");
+        assert_eq!(app.session.selected().iter().map(|id| id.0).collect::<Vec<_>>(), vec![reused]);
+        let toast = app.ui.toast.as_ref().map(|t| t.0.as_str()).unwrap_or_default();
+        assert!(toast.contains(crate::i18n::tr("Another library was opened while the dialog was up: nothing was done")), "{toast}");
+    }
+
     #[test]
     fn contact_sheet_export_shows_a_row_and_its_cross_stops_it() {
         let mut app = LightcraftApp::new(
